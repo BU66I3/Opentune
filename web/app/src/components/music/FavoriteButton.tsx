@@ -6,14 +6,18 @@ interface FavoriteButtonProps {
   videoId: string | null;
   className?: string;
   size?: number;
+  /** The filled star's colour (the cover's, in the player); else the text colour. */
+  likedColor?: string;
 }
 
 /**
  * Apple's Favorite star, backed by YouTube Music's like (a liked song joins
  * Liked Music). Only shown signed in; the state is read from the track's
- * watch page, as YouTube's own player reads it.
+ * watch page, as YouTube's own player reads it. Liking needs only the video
+ * id, so the star never waits for that read: it turns at once (useSetLiked
+ * is optimistic) and turns back, with a message, if YouTube refuses.
  */
-export function FavoriteButton({ videoId, className, size = 18 }: FavoriteButtonProps) {
+export function FavoriteButton({ videoId, className, size = 18, likedColor }: FavoriteButtonProps) {
   const signedIn = useSignedIn();
   const status = useLikeStatus(videoId);
   const setLiked = useSetLiked();
@@ -27,7 +31,7 @@ export function FavoriteButton({ videoId, className, size = 18 }: FavoriteButton
       aria-label={liked ? 'Unfavorite' : 'Favorite'}
       aria-pressed={liked}
       data-burst={bursts > 0 || undefined}
-      disabled={status.isPending}
+      style={liked && likedColor ? { color: likedColor } : undefined}
       onClick={(event) => {
         event.stopPropagation();
         if (!liked) setBursts((n) => n + 1);
