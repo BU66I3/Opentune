@@ -6,6 +6,7 @@ import { ExplicitBadge } from './ExplicitBadge';
 import { artistHref, hrefFor } from './links';
 import { playTrack } from './play';
 import { TrackMenu, useTrackContextMenu } from './TrackMenu';
+import { useArtistContextMenu, useCollectionContextMenu } from './CollectionMenu';
 
 const isPlayable = (item: MusicItem) => item.kind === 'song' || item.kind === 'video';
 
@@ -28,7 +29,7 @@ function Byline({ item }: { item: MusicItem }) {
           <span key={`${artist.name}-${i}`}>
             {i > 0 && ', '}
             {href ? (
-              <PrefetchLink to={href} className="hover:underline">
+              <PrefetchLink to={href} className="ot-link">
                 {artist.name}
               </PrefetchLink>
             ) : (
@@ -86,13 +87,15 @@ export function SquareLockup({ item, width = 220 }: { item: MusicItem; width?: n
   const href = hrefFor(item);
   const playable = isPlayable(item);
   const context = useTrackContextMenu(playable ? item : null);
+  // Albums and playlists have their own right-click menu: play, shuffle, queue, open, copy link.
+  const collection = useCollectionContextMenu(playable ? null : item);
   return (
-    <div className={`${lockup} group/card`} onContextMenu={playable ? context.onContextMenu : undefined}>
+    <div className={`${lockup} group/card`} onContextMenu={playable ? context.onContextMenu : collection.onContextMenu}>
       <LockupArtwork item={item} width={width} aspect={1} />
       <div className={caption}>
         <div className={title}>
           {href ? (
-            <PrefetchLink to={href} className="hover:underline">
+            <PrefetchLink to={href} className="ot-link">
               {item.title}
             </PrefetchLink>
           ) : (
@@ -106,6 +109,7 @@ export function SquareLockup({ item, width = 220 }: { item: MusicItem; width?: n
         </div>
       </div>
       {context.menu}
+      {collection.menu}
     </div>
   );
 }
@@ -131,11 +135,19 @@ export function VideoLockup({ item, width = 300 }: { item: MusicItem; width?: nu
 
 /** Circular artist lockup (report §2, type H). */
 export function CircleLockup({ item, width = 160 }: { item: MusicItem; width?: number }) {
+  const context = useArtistContextMenu(item);
   return (
-    <PrefetchLink to={hrefFor(item) ?? '#'} className="ot-circle-lockup group/circle flex min-w-0 flex-col items-center gap-2.5">
-      <Artwork src={item.thumbnail} displayWidth={width} radius="50%" />
-      <span className="max-w-full truncate text-center type-body group-hover/circle:underline">{item.title}</span>
-    </PrefetchLink>
+    <>
+      <PrefetchLink
+        to={hrefFor(item) ?? '#'}
+        className="ot-circle-lockup group/circle flex min-w-0 flex-col items-center gap-2.5"
+        onContextMenu={context.onContextMenu}
+      >
+        <Artwork src={item.thumbnail} displayWidth={width} radius="50%" />
+        <span className="ot-circle-name max-w-full truncate text-center type-body">{item.title}</span>
+      </PrefetchLink>
+      {context.menu}
+    </>
   );
 }
 

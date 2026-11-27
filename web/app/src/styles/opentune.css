@@ -388,6 +388,11 @@
    keeps light text off any patch that is still bright. */
 .ot-wash::after { content: ''; position: absolute; inset: 0; background: color-mix(in srgb, var(--page-tint, var(--pageBG)) 42%, transparent); }
 [data-tint='dark'] .ot-wash img, :root[data-appearance='dark'] #scrollable-page:not([data-tint]) .ot-wash img { filter: blur(72px) saturate(1.6) brightness(.78); }
+/* Settings › Appearance › Page color: the blurred cover follows a chosen dark or light page. */
+[data-tone='dark'] .ot-wash img { filter: blur(72px) saturate(1.5) brightness(.5); }
+[data-tone='dark'] .ot-wash::after { background: color-mix(in srgb, var(--page-tint) 62%, transparent); }
+[data-tone='light'] .ot-wash img { filter: blur(72px) saturate(1.3) brightness(1.25); }
+[data-tone='light'] .ot-wash::after { background: color-mix(in srgb, var(--page-tint) 60%, transparent); }
 [data-tint='dark'] .ot-detail-text { text-shadow: 0 1px 18px rgb(0 0 0 / .3); }
 
 /* Album and playlist pages: Back at the top left, and a frosted strip with the cover, title and
@@ -496,3 +501,54 @@
 /* Where focus is, for someone using the keyboard only (lib/keyboardFocus.ts): the text colour, not the key colour. */
 :root[data-keyboard] :focus-visible { outline: 2px solid var(--systemPrimary); outline-offset: 2px; }
 :root[data-keyboard] :is(input, textarea, select):focus-visible { outline-offset: 0; }
+
+/*
+ * Names that link somewhere (artists, albums, the now-playing title): no underline on hover. The
+ * name takes the key colour instead; on a page tinted by its artwork, where the key colour may
+ * clash with the tint, it dims a little. Keyboard focus gets a ring.
+ */
+.ot-link, .ot-circle-name { transition: color .18s ease, opacity .18s ease; border-radius: 4px; }
+@media (hover: hover) {
+  .ot-link:hover, .ot-circle-lockup:hover .ot-circle-name { color: var(--keyColor); }
+  [data-tint] .ot-link:hover, [data-tint] .ot-circle-lockup:hover .ot-circle-name { color: inherit; opacity: .7; }
+}
+.ot-link:focus-visible { outline: 2px solid var(--keyColor); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .ot-link, .ot-circle-name { transition: none; } }
+
+/*
+ * Home's accent glow (Settings › Appearance, dark mode only): one broad wash of the accent colour
+ * (the playing song's, when colours come from artwork) rising from the top edge. Its light comes
+ * from wide ellipses centred on the edge itself, blurred far past their shapes, so it has no
+ * spot or centre anywhere; a mask fades it into the page. It breathes very slowly, moving only
+ * transform and opacity, so it stays on the compositor.
+ */
+@property --ot-glow { syntax: '<color>'; inherits: true; initial-value: transparent; }
+.ot-home { position: relative; isolation: isolate; }
+.ot-home-glow { display: none; }
+:root[data-appearance='dark'][data-home-glow='true'] .ot-home-glow {
+  --ot-glow: var(--ot-glow-source, var(--ot-seed));
+  transition: --ot-glow 1.6s ease;
+  display: block; position: absolute; z-index: -1; pointer-events: none; overflow: hidden;
+  inset: calc(-1 * var(--ot-home-glow-top, 64px)) 0 auto 0; height: 760px;
+  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 30%, rgb(0 0 0 / .6) 58%, rgb(0 0 0 / .2) 80%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 0%, #000 30%, rgb(0 0 0 / .6) 58%, rgb(0 0 0 / .2) 80%, transparent 100%);
+  animation: ot-glow-in 1.2s ease-out both;
+}
+:root[data-appearance='dark'][data-home-glow='true'] .ot-home-glow i { display: none; }
+:root[data-appearance='dark'][data-home-glow='true'] .ot-home-glow i:first-child {
+  display: block; position: absolute; inset: -120px -10% 0 -10%;
+  background:
+    radial-gradient(70% 85% at 28% 0%, color-mix(in oklab, var(--ot-glow) 42%, transparent), transparent 100%),
+    radial-gradient(60% 75% at 78% 0%, color-mix(in oklab, var(--ot-glow) 30%, transparent), transparent 100%),
+    linear-gradient(180deg, color-mix(in oklab, var(--ot-glow) 14%, transparent), transparent 70%);
+  filter: blur(70px);
+  transform-origin: 50% 0;
+  animation: ot-glow-breathe 18s ease-in-out infinite alternate;
+}
+@keyframes ot-glow-breathe {
+  from { transform: scale(1) translate3d(0, 0, 0); opacity: .9; }
+  to { transform: scale(1.06) translate3d(2%, 12px, 0); opacity: 1; }
+}
+@keyframes ot-glow-in { from { opacity: 0; } to { opacity: 1; } }
+:root[data-motion='false'] .ot-home-glow i { animation: none !important; }
+@media (prefers-reduced-motion: reduce) { .ot-home-glow i { animation: none !important; } }
