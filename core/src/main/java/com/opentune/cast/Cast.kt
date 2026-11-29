@@ -54,10 +54,12 @@ data class CastTarget(
 
 /**
  * Casting: finding Chromecasts, DLNA renderers and Music Assistant players on the Wi-Fi, connecting
- * to one, and turning queue items into something it can play. The phone's
- * player keeps running, silently, as the queue's clock; see
- * [CastMirror][com.opentune.playback.CastMirror], which keeps the device in
- * step with it.
+ * to one, and turning queue items into something it can play. For a Chromecast or a DLNA
+ * renderer the phone's player keeps running, silently, as the queue's clock; see
+ * [CastMirror][com.opentune.playback.CastMirror], which keeps the device in step with it. A
+ * Music Assistant speaker takes the queue over instead ([MusicAssistant.handOff]), and while
+ * casting the session's player shows the speaker's queue
+ * ([MusicAssistantPlayer][com.opentune.playback.MusicAssistantPlayer]).
  */
 object Cast {
     private const val TAG = "Cast"
