@@ -10,6 +10,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
+import androidx.media3.common.Timeline
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import com.opentune.cast.CastMedia
@@ -20,7 +21,10 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.guava.future
 import kotlinx.coroutines.launch
 
@@ -39,34 +43,54 @@ import kotlinx.coroutines.launch
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MusicAssistantPlayer(
     private val ma: MusicAssistant,
-    private val scope: CoroutineScope,
+    parent: CoroutineScope,
     /** A song as Music Assistant should get it; [lookUpNow] false where finding its stream can wait until it's fetched. */
     private val prepare: suspend (item: MediaItem, lookUpNow: Boolean) -> CastMedia?,
 ) : SimpleBasePlayer(Looper.getMainLooper()) {
-    /** Songs not on the speaker yet: the phone's queue, shown until it's handed over. */
+    /**
+     * The phone's songs, shown until the speaker holds them. [play] and [positionMs] are what's
+     * wanted: pressed while the songs go over, they're applied once they're there. [sentMs] is
+     * where the first was sent to start.
+     */
     private data class Local(
         val items: List<MediaItem>,
         val index: Int,
         val positionMs: Long,
+        val play: Boolean,
         val sending: Boolean,
+        val sentMs: Long = positionMs,
         /** The speaker's song before they were sent, and when they were. */
         val before: String? = null,
         val since: Long = SystemClock.elapsedRealtime(),
     )
 
-    private data class PendingSeek(val index: Int, val positionMs: Long, val until: Long)
+    /** The queue item [itemId] picked, at [positionMs], from [from]: shown until the speaker is there, or goes elsewhere. */
+    private data class PendingSeek(val itemId: String, val positionMs: Long, val from: String?, val until: Long)
 
+    /** Its own work, all stopped when it's released. */
+    private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private var local: Local? = null
     private var pendingSeek: PendingSeek? = null
     private var pendingPlay: Boolean? = null
     private var pendingPlayUntil = 0L
+    private var volumeWanted: Int? = null
+    private var volumeUntil = 0L
+    private var volumeJob: Job? = null
+    /** The hand-off going on, if one is. */
+    private var handing: Job? = null
 
     /** The songs handed over, as sent and as the phone had them, to show them as themselves. */
     private val handed = ArrayList<Pair<CastMedia, MediaItem>>()
     private val itemsById = HashMap<String, MediaItem>()
     private val handler = Handler(Looper.getMainLooper())
-    private val watching: Job = scope.launch {
-        combine(ma.queue, ma.items, ma.status) { _, _, _ -> }.collect { invalidateState() }
+
+    init {
+        scope.launch {
+            combine(ma.queue, ma.items, ma.status) { _, _, _ -> }.collect {
+                settle()
+                invalidateState()
+            }
+        }
     }
 
     /**
@@ -81,7 +105,7 @@ class MusicAssistantPlayer(
     /** Shows the phone's [items], paused, and hands them over when played. */
     fun stage(items: List<MediaItem>, index: Int, positionMs: Long) {
         if (items.isEmpty()) return
-        local = Local(items, index.coerceIn(0, items.lastIndex), positionMs, sending = false)
+        local = Local(items, index.coerceIn(0, items.lastIndex), positionMs, play = false, sending = false)
         invalidateState()
     }
 
@@ -89,26 +113,60 @@ class MusicAssistantPlayer(
     private fun startHandOff(items: List<MediaItem>, index: Int, positionMs: Long) {
         if (items.isEmpty()) return
         val at = index.coerceIn(0, items.lastIndex)
-        local = Local(items, at, positionMs, sending = true, before = ma.queue.value.itemId)
-        send(items.drop(at).take(HAND_OFF_MAX), positionMs)
-        // A speaker that never takes them up says nothing more: the state is gone over again then.
-        handler.postDelayed({ invalidateState() }, HAND_OFF_GIVE_UP_MS + 100)
-    }
-
-    private fun send(items: List<MediaItem>, positionMs: Long) {
-        if (items.isEmpty()) return
+        local = Local(items, at, positionMs, play = true, sending = true, before = ma.queue.value.itemId)
+        pendingSeek = null
         pendingPlay = true
         pendingPlayUntil = SystemClock.elapsedRealtime() + CONFIRM_MS
-        refreshLater()
-        scope.launch {
-            // The first song as it plays, looked up now; the rest only when the speaker fetches them.
-            val songs = items.mapIndexedNotNull { i, item -> prepare(item, i == 0)?.let { it to item } }
+        val songs = items.drop(at).take(HAND_OFF_MAX)
+        // One hand-off at a time: a new one stops the last, so their songs never mix.
+        handing?.cancel()
+        handing = scope.launch {
             synchronized(handed) {
                 handed.clear()
-                handed += songs
                 itemsById.clear()
             }
-            ma.handOff(songs.map { it.first }, positionMs)
+            // Each song goes as soon as it's ready, the first looked up now; the rest are looked up only when the speaker fetches them.
+            val ready = flow {
+                songs.forEachIndexed { i, item ->
+                    val media = prepare(item, i == 0) ?: return@forEachIndexed
+                    synchronized(handed) { handed += media to item }
+                    emit(media)
+                }
+            }
+            ma.handOff(ready, positionMs)
+        }
+        // A speaker that never takes them up says nothing more: the state is gone over again then.
+        handler.postDelayed({ settle(); invalidateState() }, HAND_OFF_GIVE_UP_MS + 100)
+        refreshLater()
+    }
+
+    /**
+     * Lets the phone's songs go once the speaker holds them (or after a while, if it never takes
+     * them up), and applies what was pressed while they went over.
+     */
+    private fun settle() {
+        val l = local?.takeIf { it.sending } ?: return
+        val q = ma.queue.value
+        val now = SystemClock.elapsedRealtime()
+        val item = q.itemId
+        val playing = ma.items.value.firstOrNull { it.id == item }
+        // Playing one of the songs sent (the first, unless that one couldn't be cast).
+        val arrived = item != null && item != l.before && playing != null &&
+            mediaItemOf(playing).let { shown -> synchronized(handed) { handed.any { it.second === shown } } }
+        if (!arrived && now - l.since <= HAND_OFF_GIVE_UP_MS) return
+        local = null
+        if (!arrived || item == null) return
+        val moved = abs(l.positionMs - l.sentMs) > SEEK_TOLERANCE_MS
+        if (moved) pendingSeek = PendingSeek(item, l.positionMs, item, now + CONFIRM_MS)
+        if (!l.play) {
+            pendingPlay = false
+            pendingPlayUntil = now + CONFIRM_MS
+        }
+        if (!moved && l.play) return
+        refreshLater()
+        scope.launch {
+            if (!l.play) ma.pause()
+            if (moved) if (l.play) ma.seek(l.positionMs) else ma.cue(l.positionMs)
         }
     }
 
@@ -116,10 +174,12 @@ class MusicAssistantPlayer(
         val now = SystemClock.elapsedRealtime()
         val q = ma.queue.value
         val items = ma.items.value
+        val volume = volume(now)
         val builder = State.Builder()
-            .setAvailableCommands(COMMANDS)
+            // The volume keys only once the speaker has said what its volume is: from nothing, a press set 5%.
+            .setAvailableCommands(if (volume != null) COMMANDS else COMMANDS_WITHOUT_VOLUME)
             .setDeviceInfo(DEVICE)
-            .setDeviceVolume(((ma.status.value.volume ?: 0f) * 100).roundToInt())
+            .setDeviceVolume(volume ?: 0)
             .setShuffleModeEnabled(q.shuffle)
             .setRepeatMode(
                 when (q.repeat) {
@@ -128,36 +188,33 @@ class MusicAssistantPlayer(
                     else -> Player.REPEAT_MODE_OFF
                 },
             )
-        // The phone's songs until the speaker holds them: the first of them is playing there.
+        // The phone's songs until the speaker holds them: the first of them is starting there.
         local?.let { l ->
-            val first = l.items.getOrNull(l.index)
-            val playing = items.firstOrNull { it.id == q.itemId }
-            val arrived = l.sending && q.itemId != null && q.itemId != l.before && playing != null && mediaItemOf(playing).mediaId == first?.mediaId
-            // Not taken up after a while (MA turned it down): what the speaker has is shown.
-            val gaveUp = l.sending && now - l.since > HAND_OFF_GIVE_UP_MS
-            if (first == null || arrived || gaveUp) {
-                local = null
-            } else {
-                return builder
-                    .setPlaylist(l.items.mapIndexed { i, m -> MediaItemData.Builder("local-$i").setMediaItem(m).build() })
-                    .setCurrentMediaItemIndex(l.index)
-                    .setContentPositionMs(l.positionMs)
-                    .setPlayWhenReady(l.sending, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
-                    .setPlaybackState(if (l.sending) Player.STATE_BUFFERING else Player.STATE_READY)
-                    .build()
-            }
+            return builder
+                .setPlaylist(l.items.mapIndexed { i, m -> MediaItemData.Builder("local-$i").setMediaItem(m).build() })
+                .setCurrentMediaItemIndex(l.index)
+                .setContentPositionMs(l.positionMs)
+                .setPlayWhenReady(l.play, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+                .setPlaybackState(if (l.sending && l.play) Player.STATE_BUFFERING else Player.STATE_READY)
+                .build()
         }
         if (items.isEmpty()) {
             return builder.setPlaybackState(Player.STATE_IDLE).setPlayWhenReady(false, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST).build()
         }
-        val index = items.indexOfFirst { it.id == q.itemId }.takeIf { it >= 0 } ?: q.index.coerceIn(0, items.lastIndex)
+        val index = items.indexOfFirst { it.id == q.itemId }.takeIf { it >= 0 }
+            ?: items.indexOfFirst { it.index == q.index }.takeIf { it >= 0 }
+            ?: 0
         val positionNow = q.positionNow(now)
-        // A seek or play shown until the speaker says the same, or a while passes.
-        pendingSeek?.let { s -> if (now > s.until || s.index == index && abs(positionNow - s.positionMs) < SEEK_TOLERANCE_MS) pendingSeek = null }
+        // A seek or play shown until the speaker says the same, goes elsewhere, or a while passes.
+        pendingSeek?.let { s ->
+            val there = q.itemId == s.itemId && abs(positionNow - s.positionMs) < SEEK_TOLERANCE_MS
+            val elsewhere = q.itemId != s.from && q.itemId != s.itemId
+            if (now > s.until || there || elsewhere) pendingSeek = null
+        }
         pendingPlay?.let { p -> if (now > pendingPlayUntil || p == q.playing) pendingPlay = null }
         val seek = pendingSeek
         val playWhenReady = pendingPlay ?: q.playing
-        val shownIndex = seek?.index?.coerceIn(0, items.lastIndex) ?: index
+        val shownIndex = seek?.let { s -> items.indexOfFirst { it.id == s.itemId }.takeIf { it >= 0 } } ?: index
         val duration = items[shownIndex].durationMs
         val position = (seek?.positionMs ?: positionNow).let { if (duration > 0) it.coerceIn(0, duration) else it.coerceAtLeast(0) }
         return builder
@@ -176,6 +233,13 @@ class MusicAssistantPlayer(
             // Asked to play and not playing yet: the speaker is starting.
             .setPlaybackState(if (playWhenReady && !q.playing) Player.STATE_BUFFERING else Player.STATE_READY)
             .build()
+    }
+
+    /** The speaker's volume, 0 to 100, as shown: one just set until the speaker says the same (or a while passes); null if it's never said. */
+    private fun volume(now: Long): Int? {
+        val known = ma.status.value.volume?.let { (it * 100).roundToInt() }
+        volumeWanted?.let { w -> if (now > volumeUntil || w == known) volumeWanted = null }
+        return volumeWanted ?: known
     }
 
     /** [item] as the phone shows it: as handed over, or a YouTube song, or as MA describes it. */
@@ -207,9 +271,24 @@ class MusicAssistantPlayer(
         }
     }
 
-    private fun currentIndex(): Int {
-        val items = ma.items.value
-        return items.indexOfFirst { it.id == ma.queue.value.itemId }.takeIf { it >= 0 } ?: ma.queue.value.index
+    /**
+     * The speaker's queue item shown at [index]. Commands go by the songs as shown: the speaker's
+     * own list may have changed since, and the indices then point at other songs, or none.
+     */
+    private fun idAt(index: Int): String? {
+        val timeline = currentTimeline
+        if (index !in 0 until timeline.windowCount) return null
+        return timeline.getWindow(index, Timeline.Window()).uid as? String
+    }
+
+    /** The speaker's queue items for [songs], as the phone had them when it handed them over. */
+    private fun idsOf(songs: List<MediaItem>): List<String> =
+        ma.items.value.filter { item -> mediaItemOf(item).let { shown -> songs.any { it === shown } } }.map { it.id }
+
+    /** Waits for the hand-off going on to finish, then reads the speaker's songs as they are. */
+    private suspend fun afterHandOff() {
+        handing?.join()
+        ma.reload()
     }
 
     private fun run(block: suspend () -> Unit): ListenableFuture<*> = scope.future { block() }
@@ -221,7 +300,8 @@ class MusicAssistantPlayer(
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
         local?.let { l ->
-            if (playWhenReady && !l.sending) startHandOff(l.items, l.index, l.positionMs)
+            // Played while held: they go over now. Pressed while they go over: applied once they're there.
+            if (playWhenReady && !l.sending) startHandOff(l.items, l.index, l.positionMs) else local = l.copy(play = playWhenReady)
             return Futures.immediateVoidFuture()
         }
         pendingPlay = playWhenReady
@@ -233,19 +313,28 @@ class MusicAssistantPlayer(
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val position = if (positionMs == C.TIME_UNSET) 0 else positionMs.coerceAtLeast(0)
         local?.let { l ->
-            if (!l.sending) local = l.copy(index = mediaItemIndex.coerceIn(0, l.items.lastIndex), positionMs = position)
+            val index = mediaItemIndex.coerceIn(0, l.items.lastIndex)
+            when {
+                !l.sending -> local = l.copy(index = index, positionMs = position)
+                // Another song picked while they go over: they go again, from it.
+                index != l.index -> startHandOff(l.items, index, position)
+                else -> local = l.copy(positionMs = position)
+            }
             return Futures.immediateVoidFuture()
         }
+        val id = idAt(mediaItemIndex) ?: return Futures.immediateVoidFuture()
         // The song shown: one just picked, before the speaker has said it moved, counts.
-        val current = pendingSeek?.index ?: currentIndex()
-        pendingSeek = PendingSeek(mediaItemIndex, position, SystemClock.elapsedRealtime() + CONFIRM_MS)
+        val current = currentMediaItemIndex
+        val playing = playWhenReady
+        pendingSeek = PendingSeek(id, position, ma.queue.value.itemId, SystemClock.elapsedRealtime() + CONFIRM_MS)
         refreshLater()
         return run {
             when {
-                mediaItemIndex == current -> ma.seek(position)
+                // Paused: moved without starting it, as Music Assistant's seek would.
+                mediaItemIndex == current -> if (playing) ma.seek(position) else ma.cue(position)
                 seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> ma.next()
                 seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> ma.previous()
-                else -> ma.playIndex(mediaItemIndex, position)
+                else -> ma.playItem(id, position)
             }
         }
     }
@@ -255,7 +344,7 @@ class MusicAssistantPlayer(
         val position = if (startPositionMs == C.TIME_UNSET) 0 else startPositionMs
         // Something new picked while casting: it goes to the speaker, unless nothing's been sent yet.
         if (local?.sending == false) {
-            if (mediaItems.isNotEmpty()) local = Local(mediaItems, index, position, sending = false)
+            if (mediaItems.isNotEmpty()) local = Local(mediaItems, index, position, play = false, sending = false)
         } else {
             startHandOff(mediaItems, index, position)
         }
@@ -264,40 +353,80 @@ class MusicAssistantPlayer(
 
     override fun handleAddMediaItems(index: Int, mediaItems: List<MediaItem>): ListenableFuture<*> {
         local?.let { l ->
-            if (!l.sending) local = l.copy(items = l.items.toMutableList().apply { addAll(index.coerceIn(0, size), mediaItems) })
+            if (l.sending) {
+                // Added once all the songs going over are there, so they land after them.
+                val next = index <= l.index + 1
+                return run {
+                    afterHandOff()
+                    add(mediaItems, next)
+                }
+            }
+            val at = index.coerceIn(0, l.items.size)
+            local = l.copy(
+                items = l.items.toMutableList().apply { addAll(at, mediaItems) },
+                index = if (at <= l.index) l.index + mediaItems.size else l.index,
+            )
             return Futures.immediateVoidFuture()
         }
-        val next = index <= currentIndex() + 1
-        return run { ma.add(mediaItems.mapNotNull { prepare(it, false)?.also { m -> synchronized(handed) { handed += m to it } } }, next) }
+        val next = index <= currentMediaItemIndex + 1
+        return run { add(mediaItems, next) }
     }
+
+    private suspend fun add(mediaItems: List<MediaItem>, next: Boolean) =
+        ma.add(mediaItems.mapNotNull { item -> prepare(item, false)?.also { m -> synchronized(handed) { handed += m to item } } }, next)
 
     override fun handleRemoveMediaItems(fromIndex: Int, toIndex: Int): ListenableFuture<*> {
         local?.let { l ->
-            if (!l.sending) {
-                val left = l.items.filterIndexed { i, _ -> i !in fromIndex until toIndex }
-                local = if (left.isEmpty()) null else l.copy(items = left, index = l.index.coerceAtMost(left.lastIndex))
+            val removed = l.items.subList(fromIndex, toIndex).toList()
+            if (l.sending) {
+                return run {
+                    afterHandOff()
+                    idsOf(removed).forEach { ma.remove(it) }
+                }
+            }
+            val left = l.items.filterIndexed { i, _ -> i !in fromIndex until toIndex }
+            local = if (left.isEmpty()) {
+                null
+            } else {
+                l.copy(
+                    items = left,
+                    index = when {
+                        l.index >= toIndex -> l.index - removed.size
+                        l.index >= fromIndex -> fromIndex.coerceAtMost(left.lastIndex)
+                        else -> l.index
+                    },
+                )
             }
             return Futures.immediateVoidFuture()
         }
-        val ids = ma.items.value.subList(fromIndex.coerceAtLeast(0), toIndex.coerceAtMost(ma.items.value.size)).map { it.id }
+        val ids = (fromIndex until toIndex).mapNotNull(::idAt)
         return run { ids.forEach { ma.remove(it) } }
     }
 
     override fun handleMoveMediaItems(fromIndex: Int, toIndex: Int, newIndex: Int): ListenableFuture<*> {
+        val shift = newIndex - fromIndex
         local?.let { l ->
-            if (!l.sending) {
-                val items = l.items.toMutableList()
-                val moved = items.subList(fromIndex, toIndex).toList()
-                repeat(moved.size) { items.removeAt(fromIndex) }
-                items.addAll(newIndex.coerceIn(0, items.size), moved)
-                local = l.copy(items = items)
+            val moved = l.items.subList(fromIndex, toIndex).toList()
+            if (l.sending) {
+                return run {
+                    afterHandOff()
+                    moveAll(idsOf(moved), shift)
+                }
             }
+            val items = l.items.toMutableList()
+            repeat(moved.size) { items.removeAt(fromIndex) }
+            items.addAll(newIndex.coerceIn(0, items.size), moved)
+            val current = l.items[l.index]
+            local = l.copy(items = items, index = items.indexOfFirst { it === current }.coerceAtLeast(0))
             return Futures.immediateVoidFuture()
         }
-        val ids = ma.items.value.subList(fromIndex, toIndex.coerceAtMost(ma.items.value.size)).map { it.id }
-        val shift = newIndex - fromIndex
-        // Moved one at a time, keeping their order: the last first when moving later, the first first when earlier.
-        return run { (if (shift > 0) ids.reversed() else ids).forEach { ma.move(it, shift) } }
+        val ids = (fromIndex until toIndex).mapNotNull(::idAt)
+        return run { moveAll(ids, shift) }
+    }
+
+    /** Moves [ids] [shift] places, one at a time keeping their order: the last first when moving later, the first first when earlier. */
+    private suspend fun moveAll(ids: List<String>, shift: Int) {
+        (if (shift > 0) ids.reversed() else ids).forEach { ma.move(it, shift) }
     }
 
     override fun handleSetShuffleModeEnabled(shuffleModeEnabled: Boolean): ListenableFuture<*> = run { ma.shuffle(shuffleModeEnabled) }
@@ -312,14 +441,32 @@ class MusicAssistantPlayer(
         )
     }
 
-    override fun handleSetDeviceVolume(deviceVolume: Int, flags: Int): ListenableFuture<*> = run { ma.setVolume(deviceVolume / 100f) }
+    override fun handleSetDeviceVolume(deviceVolume: Int, flags: Int): ListenableFuture<*> = setVolume(deviceVolume)
 
-    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> = run {
-        ma.setVolume(((ma.status.value.volume ?: 0f) + VOLUME_STEP).coerceAtMost(1f))
-    }
+    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+        volume(SystemClock.elapsedRealtime())?.let { setVolume(it + VOLUME_STEP) } ?: Futures.immediateVoidFuture()
 
-    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> = run {
-        ma.setVolume(((ma.status.value.volume ?: 0f) - VOLUME_STEP).coerceAtLeast(0f))
+    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+        volume(SystemClock.elapsedRealtime())?.let { setVolume(it - VOLUME_STEP) } ?: Futures.immediateVoidFuture()
+
+    /**
+     * Sets the speaker's volume to [level], 0 to 100. Presses quicker than the speaker answers
+     * add up, each from the last one's level, and only the latest is sent once one is on its way.
+     */
+    private fun setVolume(level: Int): ListenableFuture<*> {
+        volumeWanted = level.coerceIn(0, 100)
+        volumeUntil = SystemClock.elapsedRealtime() + CONFIRM_MS
+        if (volumeJob?.isActive != true) {
+            volumeJob = scope.launch {
+                var sent: Int? = null
+                while (true) {
+                    val wanted = volumeWanted?.takeIf { it != sent } ?: break
+                    ma.setVolume(wanted / 100f)
+                    sent = wanted
+                }
+            }
+        }
+        return Futures.immediateVoidFuture()
     }
 
     override fun handlePrepare(): ListenableFuture<*> = Futures.immediateVoidFuture()
@@ -327,7 +474,8 @@ class MusicAssistantPlayer(
     override fun handleStop(): ListenableFuture<*> = handleSetPlayWhenReady(false)
 
     override fun handleRelease(): ListenableFuture<*> {
-        watching.cancel()
+        // The hand-off too: songs still going over would land after the cast has ended.
+        scope.cancel()
         handler.removeCallbacksAndMessages(null)
         return Futures.immediateVoidFuture()
     }
@@ -341,7 +489,7 @@ class MusicAssistantPlayer(
         const val CONFIRM_MS = 10_000L
         /** How near the speaker's place must be to a seek's to take the seek as done. */
         const val SEEK_TOLERANCE_MS = 2_000L
-        const val VOLUME_STEP = 0.05f
+        const val VOLUME_STEP = 5
 
         val DEVICE: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(100).build()
 
@@ -368,6 +516,14 @@ class MusicAssistantPlayer(
                 Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
                 Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
                 Player.COMMAND_RELEASE,
+            )
+            .build()
+
+        val COMMANDS_WITHOUT_VOLUME: Player.Commands = COMMANDS.buildUpon()
+            .removeAll(
+                Player.COMMAND_GET_DEVICE_VOLUME,
+                Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
+                Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
             )
             .build()
     }

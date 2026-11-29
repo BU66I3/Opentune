@@ -17,17 +17,23 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -43,6 +49,13 @@ data class MaEvent(val event: String, val objectId: String?, val data: Any?)
 class MaException(val code: Int, message: String) : Exception(message) {
     /** The token is missing, wrong or revoked: trying again with it never helps. */
     val signIn: Boolean get() = code in 20..23
+    /** No answer in time: the server may still be doing it. */
+    val timedOut: Boolean get() = code == TIMED_OUT
+
+    companion object {
+        /** Not an MA error code: the server didn't answer in time. */
+        const val TIMED_OUT = -2
+    }
 }
 
 /** What [MusicAssistant] needs of a server; a recording stands in for it in tests. */
@@ -175,7 +188,11 @@ class MaClient(
         val request = Request.Builder().url(url).build()
         socket = http.newWebSocket(request, Listener(handshake))
         try {
-            withTimeout(CONNECT_MS) { handshake.await() }
+            try {
+                withTimeout(CONNECT_MS) { handshake.await() }
+            } catch (e: TimeoutCancellationException) {
+                throw MaException(MaException.TIMED_OUT, "No answer from $url")
+            }
         } catch (e: Exception) {
             socket?.cancel()
             socket = null
@@ -213,7 +230,13 @@ class MaClient(
         try {
             val message = JSONObject().put("message_id", id).put("command", command).put("args", args)
             if (!ws.send(message.toString())) throw MaException(0, "Connection closed")
-            return withTimeout(CALL_MS) { reply.await() }
+            // Songs can take a while to be looked up (MA's YouTube Music took 8 s for one).
+            val limit = if (command == "player_queues/play_media") PLAY_MS else CALL_MS
+            return try {
+                withTimeout(limit) { reply.await() }
+            } catch (e: TimeoutCancellationException) {
+                throw MaException(MaException.TIMED_OUT, "No answer to $command")
+            }
         } finally {
             waiting.remove(id)
             pieces.remove(id)
@@ -342,6 +365,8 @@ class MaClient(
         const val REFUSED = "opentune_refused"
         private const val CONNECT_MS = 8_000L
         private const val CALL_MS = 10_000L
+        /** How long `play_media` is given: MA looks the songs up before it answers. */
+        const val PLAY_MS = 30_000L
         /** How long a connection nothing uses is kept open, for the next user. */
         private const val LINGER_MS = 30_000L
         /** Not an MA error code: a server this client can't speak to at all. */
@@ -451,6 +476,9 @@ class MusicAssistant(
     private var itemsJob: Job? = null
     /** How long the queue was when its songs were last read; they're read again when that changes. */
     @Volatile private var itemsCount = -1
+    /** One hand-off at a time: a second waits for the first to stop. */
+    private val handing = Mutex()
+    @Volatile private var closed = false
 
     val localAddress: InetAddress? get() = (client as? MaClient)?.localAddress
 
@@ -478,6 +506,9 @@ class MusicAssistant(
             ?.let { all -> (0 until all.length()).map { all.getJSONObject(it) }.firstOrNull { it.optString("player_id") == playerId } }
             ?.let(::onPlayer)
     }
+
+    /** Reads the queue's songs as they are now. */
+    suspend fun reload() = withContext(Dispatchers.IO) { loadItems() }
 
     private suspend fun loadItems() {
         val q = _queue.value
@@ -507,81 +538,202 @@ class MusicAssistant(
 
     /**
      * Hands [songs] to the speaker as its queue, the first starting at [positionMs]. The first
-     * goes alone, so it starts at once; the rest follow in batches. Songs for MA's YouTube Music
-     * come through the phone instead if it can't play them ([CastMedia.fallbackUrl]).
+     * goes alone, as soon as it's ready, so it starts at once; the rest follow in batches as
+     * they're ready. Songs for MA's YouTube Music come through the phone instead if it can't
+     * play them ([CastMedia.fallbackUrl]). Cancelling it, or [close], stops it; a second one
+     * waits for the first to stop, so the two never mix.
      */
-    suspend fun handOff(songs: List<CastMedia>, positionMs: Long) = withContext(Dispatchers.IO) {
-        val first = songs.firstOrNull() ?: return@withContext
-        val before = _queue.value.itemId
-        try {
-            send(listOf(first), "replace")
-        } catch (e: Exception) {
-            Log.w(TAG, "$name wouldn't play ${first.title}: ${e.message}")
-            if (e is MaException && e.signIn) _status.value = _status.value.copy(state = RemoteState.GONE, at = SystemClock.elapsedRealtime())
-            return@withContext
+    suspend fun handOff(songs: Flow<CastMedia>, positionMs: Long) = withContext(Dispatchers.IO) {
+        handing.withLock {
+            if (closed) return@withLock
+            forgetPlace()
+            val before = _queue.value.itemId
+            var started = false
+            var stopped = false
+            val batch = ArrayList<CastMedia>(BATCH)
+            songs.takeWhile { !closed && !stopped }.collect { song ->
+                if (!started) {
+                    started = true
+                    stopped = !start(song, before)
+                    if (!stopped && positionMs >= SEEK_MIN_MS) seekWhenStarted(positionMs, before)
+                } else {
+                    batch += song
+                    if (batch.size == BATCH) {
+                        stopped = !queueUp(batch)
+                        batch.clear()
+                    }
+                }
+            }
+            if (batch.isNotEmpty() && !closed && !stopped) queueUp(batch)
+            Unit
         }
-        if (positionMs >= SEEK_MIN_MS) scope.launch { seekWhenStarted(positionMs, before) }
-        for (batch in songs.drop(1).chunked(BATCH)) {
-            try {
-                send(batch, "add")
-            } catch (e: Exception) {
+        Unit
+    }
+
+    suspend fun handOff(songs: List<CastMedia>, positionMs: Long) = handOff(songs.asFlow(), positionMs)
+
+    /** Starts [first] as the queue's only song; false if it didn't go, and so nothing more should. */
+    private suspend fun start(first: CastMedia, before: String?): Boolean = try {
+        send(listOf(first), "replace")
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (e is MaException && e.timedOut) {
+            // MA may still be getting it (its YouTube Music can take a while): the rest go once
+            // it's there, rather than into the queue it's about to replace.
+            Log.w(TAG, "$name is slow to take ${first.title}; waiting for it")
+            arrives { it.itemId != null && it.itemId != before }.also { if (!it) Log.w(TAG, "$name never started ${first.title}") }
+        } else {
+            Log.w(TAG, "$name wouldn't play ${first.title}: ${e.message}")
+            if (e is MaException && e.signIn) gone()
+            false
+        }
+    }
+
+    /** Adds [batch] at the end of the queue; false if nothing more should go. */
+    private suspend fun queueUp(batch: List<CastMedia>): Boolean {
+        val count = _queue.value.count
+        return try {
+            send(batch, "add")
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is MaException && e.timedOut) {
+                // Maybe still being added: the next batch waits for these, so they stay in order.
+                Log.w(TAG, "$name is slow to queue ${batch.size} songs; waiting for them")
+                arrives { it.count > count }
+            } else {
                 Log.w(TAG, "couldn't queue ${batch.size} songs on $name: ${e.message}")
-                if (e is MaException && e.signIn) break
+                if (e is MaException && e.signIn) gone()
+                !(e is MaException && e.signIn)
             }
         }
     }
+
+    /** Waits, for as long as a `play_media` may take, for the queue to be as [check] says; false if it never is. */
+    private suspend fun arrives(check: (MaQueue) -> Boolean): Boolean =
+        withTimeoutOrNull(MaClient.PLAY_MS) { _queue.first(check) } != null
 
     /** Adds [songs] to the queue: straight after the current song, or at the end. */
     suspend fun add(songs: List<CastMedia>, next: Boolean) = command {
         if (songs.isNotEmpty()) send(songs, if (next) "next" else "add")
     }
 
-    /** `play_media` with [songs]: by YouTube Music's addresses first, then the phone's if MA can't play those. */
+    /** Whether [m] goes to MA's YouTube Music, with the phone's address as its backup. */
+    private fun fromYouTubeMusic(m: CastMedia) = m.fallbackUrl != null && !m.url.startsWith("http")
+
+    private fun throughPhone(m: CastMedia) = m.fallbackUrl?.let { m.copy(url = it, fallbackUrl = null) } ?: m
+
+    /**
+     * `play_media` with [songs]: by YouTube Music's addresses first, then the phone's for any MA
+     * can't play. One song MA's YouTube Music can't get (taken down, or not in this country) fails
+     * all those sent with it, so they're tried again one at a time and only those that fail come
+     * through the phone. Only when it fails most of them is it taken as not working, and every
+     * song comes through the phone from then on.
+     */
     private suspend fun send(songs: List<CastMedia>, option: String) {
-        fun args(media: List<Any>) = JSONObject().put("queue_id", queueId).put("media", JSONArray(media)).put("option", option)
-        fun address(m: CastMedia): Any = if (m.url.startsWith("http") && !m.live && !addressesOnly) builtinTrack(m) else m.url
-        if (!youTubeMusicFailed && songs.any { it.fallbackUrl != null && !it.url.startsWith("http") }) {
+        if (youTubeMusicFailed || songs.none(::fromYouTubeMusic)) return playMedia(songs.map(::throughPhone), option)
+        val refused = try {
+            playMedia(songs, option)
+            return
+        } catch (e: MaException) {
+            if (e.signIn || e.timedOut) throw e
+            e
+        }
+        if (songs.size == 1) {
+            youTubeMusicFails(refused)
+            return playMedia(songs.map(::throughPhone), option)
+        }
+        Log.w(TAG, "$name turned down ${songs.size} songs from YouTube Music (${refused.message}); trying them one at a time")
+        var failed = 0
+        // "next" puts each straight after the current song, so they go last first to keep their order.
+        val order = if (option == "next") songs.reversed() else songs
+        order.forEachIndexed { i, song ->
+            val each = if (option == "replace" && i > 0) "add" else option
             try {
-                client.call("player_queues/play_media", args(songs.map(::address)))
-                return
+                playMedia(listOf(song), each)
             } catch (e: MaException) {
-                if (e.signIn) throw e
-                // MA's YouTube Music couldn't play them (signed out, or turned away by YouTube): through the phone, then.
-                Log.w(TAG, "$name couldn't take ${songs.size} songs from YouTube Music (${e.message}); playing them through the phone")
-                youTubeMusicFailed = true
-                Cast.say(com.opentune.i18n.Tr.t("Music Assistant's YouTube Music couldn't play this, so songs play through this phone"))
+                if (e.signIn || e.timedOut) throw e
+                if (!fromYouTubeMusic(song)) {
+                    Log.w(TAG, "$name wouldn't take ${song.title}: ${e.message}")
+                    return@forEachIndexed
+                }
+                failed++
+                Log.w(TAG, "$name couldn't get ${song.title} from YouTube Music (${e.message}); it comes through the phone")
+                playMedia(listOf(throughPhone(song)), each)
             }
         }
-        val viaPhone = songs.map { s -> s.fallbackUrl?.let { s.copy(url = it, fallbackUrl = null) } ?: s }
+        if (failed * 2 > songs.size) youTubeMusicFails(refused)
+    }
+
+    private fun youTubeMusicFails(e: MaException) {
+        // MA's YouTube Music couldn't play them (signed out, or turned away by YouTube): through the phone, then.
+        Log.w(TAG, "$name's YouTube Music isn't playing songs (${e.message}); they come through the phone from now on")
+        youTubeMusicFailed = true
+        Cast.say(com.opentune.i18n.Tr.t("Music Assistant's YouTube Music couldn't play this, so songs play through this phone"))
+    }
+
+    /** `play_media` with [songs] as they are: a phone's address as a whole track with its details, or alone if the server won't take those. */
+    private suspend fun playMedia(songs: List<CastMedia>, option: String) {
+        fun args(media: List<Any>) = JSONObject().put("queue_id", queueId).put("media", JSONArray(media)).put("option", option)
+        fun address(m: CastMedia): Any = if (m.url.startsWith("http") && !m.live && !addressesOnly) builtinTrack(m) else m.url
         try {
-            client.call("player_queues/play_media", args(viaPhone.map(::address)))
+            client.call("player_queues/play_media", args(songs.map(::address)))
         } catch (e: MaException) {
-            if (e.signIn || addressesOnly || viaPhone.none { it.url.startsWith("http") && !it.live }) throw e
+            if (e.signIn || e.timedOut || addressesOnly || songs.none { it.url.startsWith("http") && !it.live }) throw e
             Log.w(TAG, "$name wouldn't take songs with their details (${e.message}); sending the addresses alone")
             addressesOnly = true
-            client.call("player_queues/play_media", args(viaPhone.map { it.url }))
+            client.call("player_queues/play_media", args(songs.map { it.url }))
         }
     }
 
     /** Set once the server has turned down songs sent as whole tracks; addresses alone go from then on. */
     @Volatile private var addressesOnly = false
 
+    /** A seek waiting for its song to get under way, and where to (the place, and when it was asked for). */
+    @Volatile private var seeking: Job? = null
+    @Volatile private var seekWanted: Pair<Long, Long>? = null
+
+    /** Where the paused song starts when played (its queue item, and the place): MA's own seek would start it. */
+    @Volatile private var cued: Pair<String, Long>? = null
+
     /**
-     * Moves the song just handed over to [positionMs] once it's under way: MA turns a seek down
-     * (its catch-all "invalid command") until then. The place moves on with the time spent waiting.
+     * Moves the song to [positionMs] once it's under way: MA turns a seek down (its catch-all
+     * "invalid command") until then. After a hand-off, that's the first song that isn't [before];
+     * otherwise the song playing now. The place moves on with the time spent waiting. A newer
+     * seek, a pause or another song picked takes its place.
      */
-    private suspend fun seekWhenStarted(positionMs: Long, before: String?) {
+    private fun seekWhenStarted(positionMs: Long, before: String?) {
+        seeking?.cancel()
         val from = SystemClock.elapsedRealtime()
-        var started: String? = null
-        repeat(START_SEEK_TRIES) {
-            delay(START_SEEK_GAP_MS)
-            val now = _queue.value.itemId
-            if (now == null || now == before) return@repeat
-            // Moved on from the song handed over (skipped meanwhile): its place no longer matters.
-            if (started != null && now != started) return
-            started = now
-            if (seekTo(positionMs + SystemClock.elapsedRealtime() - from)) return
+        seekWanted = positionMs to from
+        var on: String? = if (before == null) _queue.value.itemId else null
+        seeking = scope.launch {
+            repeat(START_SEEK_TRIES) {
+                delay(START_SEEK_GAP_MS)
+                val now = _queue.value.itemId
+                if (now == null || now == before) return@repeat
+                // Moved on from that song (skipped meanwhile): its place no longer matters.
+                if (on != null && now != on) return@launch
+                on = now
+                val done = try {
+                    seekTo(positionMs + SystemClock.elapsedRealtime() - from)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "$name wouldn't seek: ${e.message}")
+                    true
+                }
+                if (done) return@launch
+            }
         }
+    }
+
+    private fun forgetPlace() {
+        seeking?.cancel()
+        cued = null
     }
 
     override suspend fun load(media: CastMedia, positionMs: Long, play: Boolean) {
@@ -589,18 +741,64 @@ class MusicAssistant(
         if (!play) pause()
     }
 
-    override suspend fun play() = command { queue("player_queues/play") }
-    override suspend fun pause() = command { queue("player_queues/pause") }
-    suspend fun next() = command { queue("player_queues/next") }
-    suspend fun previous() = command { queue("player_queues/previous") }
-
-    /** Plays the queue's song at [index], from [positionMs]. */
-    suspend fun playIndex(index: Int, positionMs: Long = 0) = command {
-        queue("player_queues/play_index", JSONObject().put("index", index).put("seek_position", positionMs / 1000))
+    /** Plays on: from the place [cue]d, if the song was moved while paused. */
+    override suspend fun play() = command {
+        val place = cued
+        cued = null
+        if (place != null && place.first == _queue.value.itemId) {
+            queue("player_queues/play_index", JSONObject().put("index", place.first).put("seek_position", place.second / 1000))
+        } else {
+            queue("player_queues/play")
+        }
     }
 
+    override suspend fun pause() = command {
+        // A seek still waiting for the song would start it again: the place is kept for the next play instead.
+        val wanted = seekWanted.takeIf { seeking?.isActive == true }
+        seeking?.cancel()
+        queue("player_queues/pause")
+        val item = _queue.value.itemId
+        if (wanted != null && item != null) cued = item to wanted.first + SystemClock.elapsedRealtime() - wanted.second
+    }
+
+    suspend fun next() = command {
+        forgetPlace()
+        queue("player_queues/next")
+    }
+
+    suspend fun previous() = command {
+        forgetPlace()
+        queue("player_queues/previous")
+    }
+
+    /** Plays the queue's song [itemId], from [positionMs]. */
+    suspend fun playItem(itemId: String, positionMs: Long = 0) = command {
+        forgetPlace()
+        queue("player_queues/play_index", JSONObject().put("index", itemId).put("seek_position", positionMs / 1000))
+    }
+
+    /** Moves the playing song to [positionMs]; if MA turns it down for now, it's tried again once the song is under way. */
     override suspend fun seek(positionMs: Long) = command {
-        if (seekTo(positionMs)) _queue.value = _queue.value.copy(positionMs = positionMs, at = SystemClock.elapsedRealtime())
+        forgetPlace()
+        val done = seekTo(positionMs)
+        if (done || !cantSeek) moved(positionMs)
+        if (!done && !cantSeek) seekWhenStarted(positionMs, before = null)
+    }
+
+    /**
+     * Moves the paused song to [positionMs] without starting it, as MA's seek would (it starts
+     * the stream again there): it starts from there when played.
+     */
+    suspend fun cue(positionMs: Long) = command {
+        seeking?.cancel()
+        val item = _queue.value.itemId ?: return@command
+        cued = item to positionMs
+        moved(positionMs)
+    }
+
+    private fun moved(positionMs: Long) {
+        _queue.value = _queue.value.copy(positionMs = positionMs, at = SystemClock.elapsedRealtime())
+        updateStatus()
     }
 
     /** Takes the queue's song [itemId] out. */
@@ -646,7 +844,9 @@ class MusicAssistant(
     }
 
     override fun close() {
+        closed = true
         listening?.cancel()
+        seeking?.cancel()
         scope.launch {
             runCatching { queue("player_queues/stop") }
             client.release()
@@ -688,7 +888,8 @@ class MusicAssistant(
             }
             "queue_time_updated" -> if (e.objectId == queueId) (e.data as? Number)?.let { seconds ->
                 val q = _queue.value
-                if (q.state == "idle") return
+                // Stopped, or moved while paused: the place it's held at stands.
+                if (q.state == "idle" || cued?.first == q.itemId) return
                 _queue.value = q.copy(positionMs = (seconds.toDouble() * 1000).toLong(), at = SystemClock.elapsedRealtime())
                 updateStatus()
             }
@@ -712,11 +913,19 @@ class MusicAssistant(
             ?.let { (System.currentTimeMillis() - it * 1000).toLong().coerceIn(0, 10_000) } ?: 0
         // A stopped queue (an Echo Show stops rather than pauses) reports 0:00; the song is held where it was.
         val stoppedHere = state == "idle" && elapsed == 0L && itemId != null && itemId == old.itemId
+        // A place cued while paused holds until the song is played or another one is on.
+        cued?.let { if (it.first != itemId || state == "playing") cued = null }
+        val held = cued?.second
         _queue.value = MaQueue(
             state = state,
             index = if (q.isNull("current_index")) -1 else q.optInt("current_index", -1),
             itemId = itemId,
-            positionMs = if (stoppedHere) old.positionNow(now) else if (state == "playing") elapsed + since else elapsed,
+            positionMs = when {
+                held != null -> held
+                stoppedHere -> old.positionNow(now)
+                state == "playing" -> elapsed + since
+                else -> elapsed
+            },
             at = now,
             shuffle = q.optBoolean("shuffle_enabled"),
             repeat = q.optString("repeat_mode").ifBlank { "off" },
