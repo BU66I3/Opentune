@@ -87,6 +87,8 @@ object MaServer {
         _address.value = null
         prefs?.edit()?.remove("token")?.remove("address")?.apply()
         runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS) }
+        // A cast through the server ends with it, rather than going on with commands that can't reach it.
+        if (Cast.session.value?.target?.kind == CastTarget.Kind.MUSIC_ASSISTANT) Cast.disconnect()
         MaClient.forgetAll()
     }
 

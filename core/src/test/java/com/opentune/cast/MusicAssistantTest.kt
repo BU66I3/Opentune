@@ -439,6 +439,8 @@ class MusicAssistantTest {
     private class PretendServer(private val goodToken: String) : AutoCloseable {
         private val server = java.net.ServerSocket(0)
         val connections = java.util.concurrent.atomic.AtomicInteger()
+        /** Connections the client closed. */
+        val closed = java.util.concurrent.atomic.AtomicInteger()
         val commands: MutableList<String> = Collections.synchronizedList(mutableListOf<String>())
         val url get() = "ws://127.0.0.1:${server.localPort}/ws"
 
@@ -480,7 +482,10 @@ class MusicAssistantTest {
                 val mask = ByteArray(4).also(input::readFully)
                 val payload = ByteArray(length.toInt()).also(input::readFully).also { p -> for (i in p.indices) p[i] = (p[i].toInt() xor mask[i % 4].toInt()).toByte() }
                 when (head and 0x0f) {
-                    8 -> return
+                    8 -> {
+                        closed.incrementAndGet()
+                        return
+                    }
                     1 -> Unit
                     else -> continue
                 }
@@ -557,6 +562,23 @@ class MusicAssistantTest {
             } finally {
                 client.release()
             }
+        }
+    }
+
+    /** Settings changed while casting: the cast's connection goes on until the cast lets it go, then shuts. */
+    @Test fun aRetiredConnectionLastsWhileItsUsed() {
+        PretendServer("good-token").use { server ->
+            val client = MaClient(server.url, { "good-token" }, okhttp3.OkHttpClient())
+            client.retain()
+            runBlocking { client.connect() }
+            client.retire()
+            runBlocking { client.call("players/all") }
+            assertEquals(1, server.connections.get())
+            assertEquals(0, server.closed.get())
+            // Let go: shut at once, not after the usual wait for another user.
+            client.release()
+            waitUntil { server.closed.get() == 1 }
+            assertEquals(1, server.closed.get())
         }
     }
 

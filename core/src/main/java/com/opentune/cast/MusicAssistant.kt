@@ -99,6 +99,8 @@ class MaClient(
     /** The token the server turned down, or the reason it can't be used at all; no retrying until it changes. */
     @Volatile private var refusedToken: String? = null
     @Volatile private var refusal: MaException? = null
+    /** Dropped by [forgetAll] (the settings changed): shut as soon as nothing uses it. */
+    @Volatile private var retired = false
 
     private val _events = MutableSharedFlow<MaEvent>(extraBufferCapacity = 64)
     override val events: SharedFlow<MaEvent> = _events
@@ -137,6 +139,7 @@ class MaClient(
         users = (users - 1).coerceAtLeast(0)
         if (users > 0) return@synchronized
         closing?.cancel()
+        if (retired) return@synchronized shut()
         closing = scope.launch {
             delay(LINGER_MS)
             synchronized(this@MaClient) { if (users == 0) shut() }
@@ -145,6 +148,18 @@ class MaClient(
 
     /** Closes the connection now, whoever is using it (a one-off client, like Test connection's). */
     fun closeNow() = synchronized(this) {
+        closing?.cancel()
+        closing = null
+        shut()
+    }
+
+    /**
+     * Done with, after the settings changed: shut now if nothing uses it, or else when its last
+     * user lets it go. A cast using it goes on until then, rather than being cut off.
+     */
+    fun retire() = synchronized(this) {
+        retired = true
+        if (users > 0) return@synchronized
         closing?.cancel()
         closing = null
         shut()
@@ -340,9 +355,12 @@ class MaClient(
         /** The one client for the server at [url], shared by every player on it. */
         fun forServer(url: String, token: () -> String?): MaClient = clients.getOrPut(wsUrl(url)) { MaClient(wsUrl(url), token) }
 
-        /** Drops every connection, after the token or server was changed. */
+        /**
+         * Drops every connection, after the token or server was changed: the next user opens a
+         * new one. One a cast is using is shut once the cast lets it go ([retire]).
+         */
         fun forgetAll() {
-            clients.values.forEach { it.closeNow() }
+            clients.values.forEach { it.retire() }
             clients.clear()
         }
 
