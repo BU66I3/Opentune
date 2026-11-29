@@ -200,7 +200,7 @@ class MusicAssistantTest {
         waitUntil { kitchen.items.value.size == 2 }
         assertEquals(listOf("i1", "i3"), kitchen.items.value.map { it.id })
         assertNull(MusicAssistant.youTubeIdOf("ytmusic://track/short"))
-        assertEquals("dQw4w9WgXcQ", MusicAssistant.youTubeIdOf("ytmusic_free--C2P9fad2://track/dQw4w9WgXcQ"))
+        assertEquals("dQw4w9WgXcQ", MusicAssistant.youTubeIdOf("ytmusic_free--Abcd1234://track/dQw4w9WgXcQ"))
     }
 
     /** MA turns a seek down while the song handed over is starting: it's tried again once it's under way. */
@@ -854,13 +854,13 @@ class MusicAssistantTest {
         fun playing() = """[
             {"queue_id":"media_player.kitchen","state":"playing","current_index":2,"items":3,"elapsed_time":61.0,
              "elapsed_time_last_updated":${System.currentTimeMillis() / 1000.0},
-             "current_item":{"queue_item_id":"i3","name":"Third","media_item":{"uri":"ytmusic_free--C2P9fad2://track/cccccccccc3"}}}
+             "current_item":{"queue_item_id":"i3","name":"Third","media_item":{"uri":"ytmusic_free--Abcd1234://track/cccccccccc3"}}}
         ]"""
 
         /** A queue paused on the third of [ITEMS], a minute in. */
         fun paused() = """[
             {"queue_id":"media_player.kitchen","state":"paused","current_index":2,"items":3,"elapsed_time":61.0,
-             "current_item":{"queue_item_id":"i3","name":"Third","media_item":{"uri":"ytmusic_free--C2P9fad2://track/cccccccccc3"}}}
+             "current_item":{"queue_item_id":"i3","name":"Third","media_item":{"uri":"ytmusic_free--Abcd1234://track/cccccccccc3"}}}
         ]"""
 
         /** A queue of a thousand songs, playing the three hundred and first ([ITEMS]' second, read around it). */
@@ -875,7 +875,7 @@ class MusicAssistantTest {
             {"queue_item_id":"i1","name":"First","duration":200,"media_item":{"uri":"ytmusic://track/aaaaaaaaaa1","name":"First"}},
             {"queue_item_id":"i2","name":"Other","duration":200,"media_item":{"uri":"spotify://track/4uLU6hMCjMI75M1A2tKUQC","name":"Other"}},
             {"queue_item_id":"i3","name":"Third","duration":185,"image":{"path":"https://img.example/i3.jpg"},
-             "media_item":{"uri":"ytmusic_free--C2P9fad2://track/cccccccccc3","name":"Third",
+             "media_item":{"uri":"ytmusic_free--Abcd1234://track/cccccccccc3","name":"Third",
               "artists":[{"name":"Bonobo"},{"name":"Totally Enormous Extinct Dinosaurs"}],"album":{"name":"Fragments"}}}
         ]"""
 
