@@ -982,7 +982,8 @@ class PlaybackService : MediaLibraryService() {
         handBack(resume = false)
         val speaker = MusicAssistantPlayer(r, scope) { item, lookUpNow -> com.opentune.cast.Cast.mediaFor(this, item, r, lookUpNow) }
         val songs = (0 until local.mediaItemCount).map(local::getMediaItemAt)
-        val speakerBusy = r.queue.value.state != "idle" && r.items.value.isNotEmpty()
+        // Playing, not just paused: a queue left paused on the speaker (yesterday's, say) is no reason to drop the phone's.
+        val speakerBusy = r.queue.value.playing && r.items.value.isNotEmpty()
         when {
             songs.isEmpty() -> Unit
             local.playWhenReady -> speaker.handOff(songs, local.currentMediaItemIndex, local.currentPosition)
