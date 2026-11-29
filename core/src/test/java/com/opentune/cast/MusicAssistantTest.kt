@@ -298,6 +298,19 @@ class MusicAssistantTest {
         assertEquals(RemoteState.GONE, kitchen.status.value.state)
     }
 
+    /** A queue longer than is read: the songs around the current one, read once, not again on every change. */
+    @Test fun aLongQueueIsReadAroundItsSong() {
+        val ma = FakeMa(queues = long(), items = ITEMS)
+        val kitchen = kitchen(ma)
+        assertTrue(ma.sent("player_queues/items").first().contains("\"offset\":200"))
+        assertEquals(listOf(200, 201, 202), kitchen.items.value.map { it.index })
+        Thread.sleep(600)
+        val reads = ma.sent("player_queues/items").size
+        repeat(3) { ma.replay(queueEvent("media_player.kitchen", "playing", "i2", "spotify://track/4uLU6hMCjMI75M1A2tKUQC", it.toDouble(), index = 301, items = 1000)) }
+        Thread.sleep(600)
+        assertEquals(reads, ma.sent("player_queues/items").size)
+    }
+
     // ---- The session's player while casting ----------------------------------------------
 
     private fun phoneSong(id: String) = MediaItem.Builder()
@@ -626,6 +639,13 @@ class MusicAssistantTest {
             {"queue_id":"media_player.kitchen","state":"playing","current_index":2,"items":3,"elapsed_time":61.0,
              "elapsed_time_last_updated":${System.currentTimeMillis() / 1000.0},
              "current_item":{"queue_item_id":"i3","name":"Third","media_item":{"uri":"ytmusic_free--C2P9fad2://track/cccccccccc3"}}}
+        ]"""
+
+        /** A queue of a thousand songs, playing the three hundred and first ([ITEMS]' second, read around it). */
+        fun long() = """[
+            {"queue_id":"media_player.kitchen","state":"playing","current_index":300,"items":1000,"elapsed_time":5.0,
+             "elapsed_time_last_updated":${System.currentTimeMillis() / 1000.0},
+             "current_item":{"queue_item_id":"i2","name":"Other","media_item":{"uri":"spotify://track/4uLU6hMCjMI75M1A2tKUQC"}}}
         ]"""
 
         /** Shaped as `player_queues/items` answers: two YouTube Music songs and one from elsewhere. */

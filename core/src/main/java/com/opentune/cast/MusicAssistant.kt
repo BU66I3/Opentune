@@ -394,6 +394,8 @@ data class MaItem(
     val album: String?,
     val imageUrl: String?,
     val durationMs: Long,
+    /** Its place in the whole queue: a long queue is read only around its current song. */
+    val index: Int = 0,
 ) {
     /** Its YouTube id, for a song from a YouTube Music provider: one the phone can play itself. */
     val youTubeId: String? get() = MusicAssistant.youTubeIdOf(uri)
@@ -440,10 +442,15 @@ class MusicAssistant(
     /** The queue as it last said it was. */
     val queue: StateFlow<MaQueue> = _queue
     private val _items = MutableStateFlow<List<MaItem>>(emptyList())
-    /** The queue's songs, in the order they play. */
+    /**
+     * The queue's songs, in the order they play: all of them, or for a long queue the
+     * [ITEMS_MAX] around its current song ([MaItem.index] is each one's place in the whole).
+     */
     val items: StateFlow<List<MaItem>> = _items
     private var listening: Job? = null
     private var itemsJob: Job? = null
+    /** How long the queue was when its songs were last read; they're read again when that changes. */
+    @Volatile private var itemsCount = -1
 
     val localAddress: InetAddress? get() = (client as? MaClient)?.localAddress
 
@@ -473,13 +480,19 @@ class MusicAssistant(
     }
 
     private suspend fun loadItems() {
+        val q = _queue.value
+        // A long queue is read around its current song, a few before it and the rest after.
+        val from = if (q.count <= ITEMS_MAX) 0 else (q.index - ITEMS_BEFORE).coerceIn(0, q.count - ITEMS_MAX)
         val all = try {
-            client.call("player_queues/items", JSONObject().put("queue_id", queueId).put("limit", ITEMS_MAX).put("offset", 0)) as? JSONArray
+            client.call("player_queues/items", JSONObject().put("queue_id", queueId).put("limit", ITEMS_MAX).put("offset", from)) as? JSONArray
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "couldn't read the queue on $name: ${e.message}")
             return
         } ?: return
-        _items.value = (0 until all.length()).mapNotNull { all.optJSONObject(it)?.let(::itemOf) }
+        itemsCount = q.count
+        _items.value = (0 until all.length()).mapNotNull { i -> all.optJSONObject(i)?.let(::itemOf)?.copy(index = from + i) }
         updateStatus()
     }
 
@@ -707,10 +720,10 @@ class MusicAssistant(
             at = now,
             shuffle = q.optBoolean("shuffle_enabled"),
             repeat = q.optString("repeat_mode").ifBlank { "off" },
-            count = q.optInt("items", _items.value.size),
+            count = q.optInt("items", old.count),
         )
         // Songs it has that aren't read yet (or no longer has): read again.
-        if (q.has("items") && q.optInt("items") != _items.value.size || itemId != null && _items.value.none { it.id == itemId }) reloadItems()
+        if (q.has("items") && q.optInt("items") != itemsCount || itemId != null && _items.value.none { it.id == itemId }) reloadItems()
         updateStatus()
     }
 
@@ -740,8 +753,10 @@ class MusicAssistant(
         private const val START_SEEK_GAP_MS = 1_000L
         /** How many songs go in each `play_media` after the first. */
         private const val BATCH = 25
-        /** How many of the queue's songs are read. */
+        /** How many of the queue's songs are read: for a longer queue, those around its current song. */
         private const val ITEMS_MAX = 500
+        /** How many songs before the current one are read, in a queue longer than [ITEMS_MAX]. */
+        private const val ITEMS_BEFORE = 100
         private const val ITEMS_SETTLE_MS = 300L
 
         /** How a YouTube song is handed to MA's YouTube Music provider, which fetches it itself. */
