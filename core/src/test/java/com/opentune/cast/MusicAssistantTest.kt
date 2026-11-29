@@ -3,7 +3,14 @@ package com.opentune.cast
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
+import androidx.media3.session.MediaSession
+import androidx.test.core.app.ApplicationProvider
+import com.opentune.data.settings.AppSettings
 import com.opentune.playback.MusicAssistantPlayer
+import com.opentune.playback.PlaybackService
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -12,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -24,6 +32,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
@@ -420,7 +429,7 @@ class MusicAssistantTest {
     private fun phoneSong(id: String) = MediaItem.Builder()
         .setMediaId(id)
         .setUri("https://example.com/$id")
-        .setMediaMetadata(MediaMetadata.Builder().setTitle("Song $id").setArtist("Artist").build())
+        .setMediaMetadata(MediaMetadata.Builder().setTitle("Song $id").setArtist("Bonobo").build())
         .build()
 
     private fun player(kitchen: MusicAssistant, scope: CoroutineScope) = MusicAssistantPlayer(kitchen, scope) { item, _ ->
@@ -640,6 +649,140 @@ class MusicAssistantTest {
         assertEquals("ytmusic_free://track/dQw4w9WgXcQ", MusicAssistant.youTubeUri("dQw4w9WgXcQ", "ytmusic_free"))
         // What it plays is known as the song sent.
         assertTrue(MusicAssistant.sameMedia("ytmusic_free://track/dQw4w9WgXcQ", "ytmusic_free://track/dQw4w9WgXcQ"))
+    }
+
+    /** Disconnect in Settings ends a cast through the server, and leaves any other going. */
+    @Test fun disconnectingFromTheServerEndsItsCast() {
+        val ma = FakeMa()
+        try {
+            castTo(kitchen(ma))
+            MaServer.forget()
+            assertNull(Cast.session.value)
+            waitUntil { ma.released == 1 }
+            assertEquals(1, ma.sent("player_queues/stop").size)
+            // One to something else has nothing to do with the server.
+            val dlna = DlnaDevice("Kitchen Speaker", "http://127.0.0.1:1/avt", null, "uuid:1")
+            castTo(Dlna(dlna.name, dlna.transportUrl, dlna.renderingUrl), CastTarget("uuid:1", dlna.name, CastTarget.Kind.DLNA, "127.0.0.1", dlna = dlna))
+            MaServer.forget()
+            assertEquals("uuid:1", Cast.session.value?.target?.id)
+        } finally {
+            Cast.disconnect()
+        }
+    }
+
+    // ---- The phone's side, in the service that plays -----------------------------------
+
+    /** Cast while paused: a queue left paused on the speaker doesn't take the place of the phone's, which is held until played. */
+    @Test fun aQueueLeftPausedOnTheSpeakerGivesWay() = withService { session ->
+        val ma = FakeMa(queues = paused(), items = ITEMS_WITHOUT_ART)
+        castTo(kitchen(ma))
+        waitUntil { session.player is MusicAssistantPlayer }
+        val shown = session.player
+        assertTrue(shown is MusicAssistantPlayer)
+        assertEquals(listOf("local:1", "local:2", "local:3"), shown.songs())
+        assertEquals(1, shown.currentMediaItemIndex)
+        assertEquals(20_000L, shown.currentPosition)
+        assertFalse(shown.playWhenReady)
+        assertTrue(ma.sent("player_queues/play_media").isEmpty())
+    }
+
+    /** Cast while paused to a speaker that's playing: the phone joins its queue rather than taking its place. */
+    @Test fun aPlayingSpeakerIsJoined() = withService(songs = listOf("cccccccccc3", "local:1", "local:2")) { session ->
+        val ma = FakeMa(queues = playing(), items = ITEMS_WITHOUT_ART)
+        castTo(kitchen(ma))
+        waitUntil { session.player is MusicAssistantPlayer }
+        val shown = session.player
+        assertTrue(shown is MusicAssistantPlayer)
+        assertEquals(listOf("aaaaaaaaaa1", "spotify://track/4uLU6hMCjMI75M1A2tKUQC", "cccccccccc3"), shown.songs())
+        assertEquals(2, shown.currentMediaItemIndex)
+        assertTrue(shown.isPlaying)
+        assertTrue(ma.calls.none { it.startsWith("player_queues/play") })
+    }
+
+    /** The speaker switched off, taken out of Music Assistant, or its token refused: the cast ends, and the phone has the queue again. */
+    @Test fun aSpeakerThatGoesAwayGivesTheQueueBack() {
+        val ways = mapOf(
+            "switched off" to """{"event":"player_updated","object_id":"media_player.kitchen","data":{"player_id":"media_player.kitchen","available":false}}""",
+            "taken out" to """{"event":"player_removed","object_id":"media_player.kitchen"}""",
+            "refused" to """{"event":"${MaClient.REFUSED}"}""",
+        )
+        ways.forEach { (way, event) ->
+            withService { session ->
+                val phone = session.player
+                val ma = FakeMa(queues = paused(), items = ITEMS_WITHOUT_ART)
+                castTo(kitchen(ma))
+                waitUntil { session.player is MusicAssistantPlayer }
+                // Moved on while the speaker had it: the phone goes to the same song and place.
+                session.player.seekTo(2, 30_000)
+                assertEquals(way, 2, session.player.currentMediaItemIndex)
+                ma.replay(event)
+                waitUntil { session.player === phone }
+                assertNull(way, Cast.session.value)
+                assertTrue(way, session.player === phone)
+                assertEquals(way, "local:3", phone.currentMediaItem?.mediaId)
+                assertEquals(way, 30_000L, phone.currentPosition)
+                assertFalse(way, phone.playWhenReady)
+                waitUntil { ma.released == 1 }
+                assertEquals(way, 1, ma.released)
+            }
+        }
+    }
+
+    /** A speaker that goes away while it plays: the phone plays on, from the speaker's song and place. */
+    @Test fun thePhonePlaysOnWhenAPlayingSpeakerGoesAway() = withService(songs = listOf("cccccccccc3", "local:1", "local:2")) { session ->
+        val phone = session.player
+        val ma = FakeMa(queues = playing(), items = ITEMS_WITHOUT_ART)
+        castTo(kitchen(ma))
+        waitUntil { session.player is MusicAssistantPlayer && session.player.isPlaying }
+        assertFalse(phone.playWhenReady)
+        ma.replay("""{"event":"player_removed","object_id":"media_player.kitchen"}""")
+        waitUntil { session.player === phone }
+        assertNull(Cast.session.value)
+        assertEquals("cccccccccc3", phone.currentMediaItem?.mediaId)
+        assertTrue("at ${phone.currentPosition}", phone.currentPosition in 60_000L..75_000L)
+        assertTrue(phone.playWhenReady)
+    }
+
+    /** Runs [test] with the service that plays, holding [songs] (each a file), paused at the second, 20 seconds in. */
+    private fun withService(songs: List<String> = listOf("local:1", "local:2", "local:3"), test: (MediaSession) -> Unit) {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        AppSettings.init(context)
+        val settings = AppSettings.playback.value
+        // Nothing is asked of the network: the songs are files with their artists, and nothing more is looked up for them.
+        AppSettings.updatePlayback { it.copy(autoplay = false, preloadUpcoming = false, sponsorBlock = false, loudnessNormalization = false, pauseListeningHistory = true) }
+        val file = File.createTempFile("silence", ".wav").apply { writeBytes(silence(seconds = 120)) }
+        val service = Robolectric.buildService(PlaybackService::class.java).create()
+        try {
+            val info = MediaSession.ControllerInfo.createTestOnlyControllerInfo("test", 0, 0, 0, 0, true, android.os.Bundle.EMPTY, true)
+            val session = service.get().onGetSession(info)!!
+            session.player.setMediaItems(songs.map { phoneSong(it).buildUpon().setUri(android.net.Uri.fromFile(file)).build() }, 1, 20_000)
+            ShadowLooper.idleMainLooper()
+            test(session)
+        } finally {
+            Cast.disconnect()
+            ShadowLooper.idleMainLooper()
+            service.destroy()
+            AppSettings.updatePlayback { settings }
+            file.delete()
+        }
+    }
+
+    /** As [Cast.connect] leaves it, connected to [receiver]; with no server to connect to, its session is set here. */
+    private fun castTo(receiver: Receiver, target: CastTarget = CastTarget("ma:s:media_player.kitchen", receiver.name, CastTarget.Kind.MUSIC_ASSISTANT, "127.0.0.1")) {
+        val session = Cast::class.java.getDeclaredField("_session").apply { isAccessible = true }.get(Cast)
+        @Suppress("UNCHECKED_CAST")
+        (session as MutableStateFlow<Cast.Session?>).value = Cast.Session(target, receiver)
+    }
+
+    private fun Player.songs() = (0 until mediaItemCount).map { getMediaItemAt(it).mediaId }
+
+    /** A WAV file of nothing: 8 kHz, 16 bits, mono. */
+    private fun silence(seconds: Int): ByteArray {
+        val data = seconds * 8_000 * 2
+        return ByteBuffer.allocate(44 + data).order(ByteOrder.LITTLE_ENDIAN)
+            .put("RIFF".toByteArray()).putInt(36 + data).put("WAVEfmt ".toByteArray()).putInt(16)
+            .putShort(1).putShort(1).putInt(8_000).putInt(16_000).putShort(2).putShort(16)
+            .put("data".toByteArray()).putInt(data).array()
     }
 
     @Test fun picksCastablePlayers() {
@@ -878,6 +1021,9 @@ class MusicAssistantTest {
              "media_item":{"uri":"ytmusic_free--Abcd1234://track/cccccccccc3","name":"Third",
               "artists":[{"name":"Bonobo"},{"name":"Totally Enormous Extinct Dinosaurs"}],"album":{"name":"Fragments"}}}
         ]"""
+
+        /** [ITEMS], with no artwork to fetch. */
+        val ITEMS_WITHOUT_ART = ITEMS.replace(Regex(""""image":\{[^}]*\},"""), "").also { check("https:" !in it) }
 
         /** Shaped as `player_queues/all` answers, cut down. */
         const val QUEUES = """[
