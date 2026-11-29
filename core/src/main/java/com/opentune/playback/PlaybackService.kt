@@ -120,6 +120,8 @@ class PlaybackService : MediaLibraryService() {
     private var localPlayer: ExoPlayer? = null
     /** The session's player while a Music Assistant speaker has the queue. */
     private var maPlayer: MusicAssistantPlayer? = null
+    /** Ends the cast if the Music Assistant speaker goes away, or can't be used any more. */
+    private var maGone: Job? = null
     private var radioJob: Job? = null
     private var radioSeed: String? = null
     /** The radio job is waiting before its next round, so a connection coming back can start it at once. */
@@ -991,6 +993,12 @@ class PlaybackService : MediaLibraryService() {
         maPlayer = speaker
         session.player = speaker
         refreshButtons()
+        // Switched off, taken out of Music Assistant, or its token refused: the cast ends, and the phone takes the queue back.
+        maGone = scope.launch {
+            r.status.first { it.state == com.opentune.cast.RemoteState.GONE }
+            Log.w(TAG, "${r.name} is gone; ending the cast")
+            com.opentune.cast.Cast.lost(r)
+        }
     }
 
     /**
@@ -999,6 +1007,8 @@ class PlaybackService : MediaLibraryService() {
      * the speaker was playing and [resume].
      */
     private fun handBack(resume: Boolean = true) {
+        maGone?.cancel()
+        maGone = null
         val speaker = maPlayer ?: return
         maPlayer = null
         val local = localPlayer

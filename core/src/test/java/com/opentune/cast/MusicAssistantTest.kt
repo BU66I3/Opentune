@@ -286,6 +286,18 @@ class MusicAssistantTest {
         assertTrue(ma.calls.any { it.startsWith("player_queues/stop") })
     }
 
+    /** The token turned down on reconnecting, or a command turned down for it: the speaker can't be used, and the cast ends. */
+    @Test fun aSpeakerThatCantBeUsedAnyMoreIsGone() {
+        val refused = kitchen(FakeMa())
+        refused.onEvent(MaEvent(MaClient.REFUSED, null, null))
+        assertEquals(RemoteState.GONE, refused.status.value.state)
+        val ma = FakeMa()
+        val kitchen = kitchen(ma)
+        ma.fail = MaException(23, "Invalid or expired token")
+        runBlocking { kitchen.play() }
+        assertEquals(RemoteState.GONE, kitchen.status.value.state)
+    }
+
     // ---- The session's player while casting ----------------------------------------------
 
     private fun phoneSong(id: String) = MediaItem.Builder()

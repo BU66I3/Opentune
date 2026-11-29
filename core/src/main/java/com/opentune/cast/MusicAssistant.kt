@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -285,6 +286,8 @@ class MaClient(
                 refusedToken = token()?.trim()
                 refusal = e
                 _problem.value = e.message
+                // Turned away on reconnecting: whatever uses the connection can't any more.
+                _events.tryEmit(MaEvent(REFUSED, null, null))
             }
             handshake.completeExceptionally(e)
             ws.close(1000, null)
@@ -333,9 +336,10 @@ class MaClient(
         const val SCHEMA = 65
         /** Tokens, and so `auth`, came in with schema 28 (MA 2.7). */
         const val MIN_SCHEMA = 28
-        /** Not sent by the server: the client's own markers for a fresh or a lost connection. */
+        /** Not sent by the server: the client's own markers for a fresh, a lost or a refused connection. */
         const val CONNECTED = "opentune_connected"
         const val DISCONNECTED = "opentune_disconnected"
+        const val REFUSED = "opentune_refused"
         private const val CONNECT_MS = 8_000L
         private const val CALL_MS = 10_000L
         /** How long a connection nothing uses is kept open, for the next user. */
@@ -640,8 +644,20 @@ class MusicAssistant(
     private suspend fun queue(command: String, args: JSONObject = JSONObject()) = client.call(command, args.put("queue_id", queueId))
 
     private suspend fun command(block: suspend () -> Unit) = withContext(Dispatchers.IO) {
-        runCatching { block() }.onFailure { Log.w(TAG, "command to $name failed: ${it.message}") }
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "command to $name failed: ${e.message}")
+            if (e is MaException && e.signIn) gone()
+        }
         Unit
+    }
+
+    /** The player went away, or can't be used any more (its token refused): the cast ends. */
+    private fun gone() {
+        _status.value = _status.value.copy(state = RemoteState.GONE, at = SystemClock.elapsedRealtime())
     }
 
     // ---- What it's doing ---------------------------------------------------------
@@ -649,10 +665,9 @@ class MusicAssistant(
     internal fun onEvent(e: MaEvent) {
         when (e.event) {
             MaClient.CONNECTED -> scope.launch { refresh() }
+            MaClient.REFUSED -> gone()
             "player_updated" -> if (e.objectId == playerId) (e.data as? JSONObject)?.let(::onPlayer)
-            "player_removed" -> if (e.objectId == playerId) {
-                _status.value = _status.value.copy(state = RemoteState.GONE, at = SystemClock.elapsedRealtime())
-            }
+            "player_removed" -> if (e.objectId == playerId) gone()
             "queue_updated" -> if (e.objectId == queueId) (e.data as? JSONObject)?.let(::onQueue)
             "queue_items_updated" -> if (e.objectId == queueId) {
                 (e.data as? JSONObject)?.let(::onQueue)
@@ -669,11 +684,8 @@ class MusicAssistant(
 
     private fun onPlayer(p: JSONObject) {
         val volume = if (p.isNull("volume_level")) _status.value.volume else p.optInt("volume_level") / 100f
-        if (p.has("available") && !p.optBoolean("available", true)) {
-            _status.value = _status.value.copy(state = RemoteState.GONE, volume = volume, at = SystemClock.elapsedRealtime())
-            return
-        }
         _status.value = _status.value.copy(volume = volume)
+        if (p.has("available") && !p.optBoolean("available", true)) gone()
     }
 
     internal fun onQueue(q: JSONObject) {
