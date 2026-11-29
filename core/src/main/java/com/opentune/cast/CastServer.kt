@@ -47,6 +47,8 @@ object CastServer {
         ) : Source {
             /** The tagged header and the stream's whole length, once worked out; [NONE] if it can't be tagged. */
             @Volatile internal var tagged: Any? = null
+            /** How many times its start couldn't be read to tag it. */
+            internal var probeFailures = 0
         }
 
         /** A stream that can't be tagged, so it passes through as it is. */
@@ -166,20 +168,37 @@ object CastServer {
         passThrough(out, source, range, head)
     }
 
-    /** Works out [source]'s tagged header once, from its first bytes; null if it can't be tagged. */
+    /**
+     * Works out [source]'s tagged header once, from its first bytes; null if it can't be tagged.
+     * A stream that was read and can't be tagged isn't tried again; one that couldn't be read (a
+     * dropped connection, say) is, the next time it's asked for, a few times.
+     */
     private fun tagsFor(source: Source.Web, tags: Mp4Tags.Tags): Tagged? = synchronized(source) {
         source.tagged?.let { return it as? Tagged }
+        var untaggable = false
         val made = runCatching {
             fetch(source, "bytes=0-${PROBE_BYTES - 1}", head = false) { response ->
-                val total = response.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: return@fetch null
+                // Sent whole, not the range asked for: it can't be served in parts with a new header.
+                val total = response.header("Content-Range")?.substringAfterLast('/')?.toLongOrNull()
+                if (total == null) {
+                    untaggable = true
+                    return@fetch null
+                }
                 val bytes = response.body?.byteStream()?.use { it.readNBytesCompat(PROBE_BYTES) } ?: return@fetch null
                 val result = Mp4Tags.tag(bytes, tags)
-                if (result == null) Log.i(TAG, "stream not tagged: ${Mp4Tags.describe(bytes)}")
-                else Log.i(TAG, "stream tagged: header ${result.replaced} -> ${result.header.size} bytes of $total")
+                if (result == null) {
+                    untaggable = true
+                    Log.i(TAG, "stream not tagged: ${Mp4Tags.describe(bytes)}")
+                } else {
+                    Log.i(TAG, "stream tagged: header ${result.replaced} -> ${result.header.size} bytes of $total")
+                }
                 result?.let { Tagged(it.header, it.replaced, total, bytes) }
             }
         }.onFailure { Log.d(TAG, "couldn't tag a stream: ${it.message}") }.getOrNull()
-        source.tagged = made ?: Source.NONE
+        when {
+            made != null -> source.tagged = made
+            untaggable || ++source.probeFailures >= PROBE_TRIES -> source.tagged = Source.NONE
+        }
         made
     }
 
@@ -306,6 +325,8 @@ object CastServer {
 
     /** How much of a stream is read to find its header; YouTube's is a few kilobytes. */
     private const val PROBE_BYTES = 64 * 1024
+    /** How many times a stream's start is read to tag it, when reading it fails, before it goes untagged. */
+    private const val PROBE_TRIES = 3
 
     /** What DLNA renderers look for before they'll stream and seek. */
     private val DLNA_HEADERS = mapOf(

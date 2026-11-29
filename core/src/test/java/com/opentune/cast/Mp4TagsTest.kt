@@ -106,6 +106,32 @@ class Mp4TagsTest {
         }
     }
 
+    /** A stream whose start couldn't be read once (a dropped connection) is tagged the next time it's asked for. */
+    @Test fun aStreamThatFailedToOpenIsTaggedNextTime() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        CastServer.start(context)
+        try {
+            val original = stream(mdatBytes = 10_000)
+            val file = File.createTempFile("ytaudio", ".m4a").apply { writeBytes(original); deleteOnExit() }
+            val loopback = InetAddress.getLoopbackAddress()
+            val upstream = CastServer.publish(CastServer.Source.OnPhone(file, "audio/mp4"), loopback)
+            var opens = 0
+            val url = CastServer.publish(
+                CastServer.Source.Web("audio/mp4", tags) { if (opens++ == 0) throw java.io.IOException("connection reset") else upstream to emptyMap() },
+                loopback,
+            )
+            val http = OkHttpClient()
+            // The first time, untagged.
+            http.newCall(Request.Builder().url(url).build()).execute().use { assertArrayEquals(original, it.body!!.bytes()) }
+            val tagged = Mp4Tags.tag(original, tags)!!
+            http.newCall(Request.Builder().url(url).build()).execute().use {
+                assertArrayEquals(tagged.header + original.copyOfRange(tagged.replaced, original.size), it.body!!.bytes())
+            }
+        } finally {
+            CastServer.stop()
+        }
+    }
+
     private fun box(type: String, body: ByteArray = ByteArray(0)): ByteArray =
         ByteBuffer.allocate(8 + body.size).putInt(8 + body.size).put(type.toByteArray(Charsets.ISO_8859_1)).put(body).array()
 
