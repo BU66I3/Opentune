@@ -91,6 +91,22 @@ class CastMirror(private val context: Context, private val player: Player, priva
         val r = receiver ?: return
         commandAt = SystemClock.elapsedRealtime()
         scope.launch { r.block() }
+        recheck()
+    }
+
+    private var recheckJob: Job? = null
+
+    /**
+     * Reports in the moments after a command are passed over; a device that then says nothing
+     * more (an Echo Show that didn't take a play, so stayed paused) left the phone showing what
+     * was asked of it. Once that time is up, what the device last said is gone over again.
+     */
+    private fun recheck() {
+        recheckJob?.cancel()
+        recheckJob = scope.launch {
+            kotlinx.coroutines.delay(SETTLE_MS + 200)
+            receiver?.status?.value?.let(::onRemote)
+        }
     }
 
     private inline fun follow(block: () -> Unit) {
@@ -126,8 +142,8 @@ class CastMirror(private val context: Context, private val player: Player, priva
             return
         }
         val current = player.currentMediaItem?.mediaId
-        if (s.mediaId != null && s.mediaId != current) return
         val settling = SystemClock.elapsedRealtime() - commandAt < SETTLE_MS
+        if (s.mediaId != null && s.mediaId != current) return
         when (s.state) {
             RemoteState.LOADING, RemoteState.BUFFERING -> {
                 if (player.playWhenReady) {
