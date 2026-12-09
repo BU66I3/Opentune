@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -454,11 +455,18 @@ data class PlaybackSettings(
     val normalizeOnSpeaker: Boolean = false,
     /** Where normalization sets songs: below, at or above YouTube's reference level. */
     val volumeLevel: VolumeLevel = VolumeLevel.LOUD,
+    /** Off by default, and saved under a new name so it goes off once for everyone. */
+    @SerialName("skipSilenceOff")
     val skipSilence: Boolean = false,
     /** Mid/side stereo widening. */
     val spatialAudio: Boolean = false,
     /** The "Clarity" tone curve in the app's DSP. */
     val clarity: Boolean = false,
+    /**
+     * When the queue runs out, recommended songs keep coming. On, and saved under a new name so
+     * it comes on once for everyone who had turned it off.
+     */
+    @SerialName("autoplayOn")
     val autoplay: Boolean = true,
     /** Autoplay won't add anything already played or queued this session. */
     val noRepeatInSession: Boolean = false,
@@ -576,8 +584,14 @@ data class PlaybackSettings(
     val resumeOnConnect: Boolean = false,
     /** Pause when the media volume is turned all the way down, and resume when it comes back up. */
     val pauseAtZeroVolume: Boolean = false,
-    /** Skip the non-music parts of music videos, from SponsorBlock. */
-    val sponsorBlock: Boolean = true,
+    /** Play again when another app (a Reel, a Short) that took the sound stops (see ResumeAfterOthers). */
+    val resumeAfterOtherApps: Boolean = false,
+    /**
+     * Skip the non-music parts of music videos, from SponsorBlock. Off by default, and saved
+     * under a new name so it goes off once for everyone.
+     */
+    @SerialName("skipNonMusicOff")
+    val sponsorBlock: Boolean = false,
     /** SponsorBlock categories to skip, by API name. */
     val sponsorBlockCategories: Set<String> = DEFAULT_SPONSORBLOCK_CATEGORIES,
 )
@@ -631,6 +645,13 @@ data class InterfaceSettings(
     val liquidSongStart: Boolean = false,
     /** Solid fills instead of frosted glass. */
     val reduceBlur: Boolean = false,
+    /**
+     * The Material look: flat Material You surfaces in the wallpaper's colours, with no glass
+     * or blur (see [materialLookApplied]). Lighter to draw on slower phones.
+     */
+    val materialLook: Boolean = false,
+    /** What the Material look changed, as it was just before; given back when it's turned off. */
+    val materialSnapshot: MaterialSwitches? = null,
     /** How every sheet is filled: frosted blur, or the app's own theme. */
     val sheetStyle: SheetStyle = SheetStyle.BLUR,
     val fullScreenCover: Boolean = false,
@@ -687,7 +708,7 @@ data class InterfaceSettings(
     /** Draw the played part of the seek bar as a moving wave. */
     val wavySeekbar: Boolean = false,
     /** The song's own wave above the seek bar, read from the audio already on the phone. */
-    val seekbarWaveform: Boolean = false,
+    val seekbarWaveform: Boolean = true,
     /** How thick the seek bar's track is. */
     val seekbarThickness: SeekbarThickness = SeekbarThickness.REGULAR,
     /** What marks the place on the seek bar. */
@@ -784,8 +805,13 @@ data class InterfaceSettings(
     val lyricsAlign: LyricsAlign = LyricsAlign.LEFT,
     /** A soft glow around the line being sung, whatever the lyrics animation. */
     val lyricsGlow: Boolean = false,
-    /** While lyrics are on screen, the screen stays on instead of dimming and locking. */
-    val keepScreenOnLyrics: Boolean = false,
+    /**
+     * While lyrics are on screen and a song plays, the screen stays on instead of dimming and
+     * locking. On by default; saved under a new name so it comes on once for everyone, as the
+     * old one was off unless picked.
+     */
+    @SerialName("keepLyricsAwake")
+    val keepScreenOnLyrics: Boolean = true,
     /** On the lyrics page the device's navigation bar is hidden, its space left empty. */
     val hideNavigationBarOnLyrics: Boolean = false,
     /** On the lyrics page the phone's status bar is hidden, its space left empty. */
@@ -1338,6 +1364,8 @@ object AppSettings {
     fun updateEqualizer(t: (EqualizerSettings) -> EqualizerSettings) = update { it.copy(equalizer = t(it.equalizer)) }
     fun updatePlayback(t: (PlaybackSettings) -> PlaybackSettings) = update { it.copy(playback = t(it.playback)) }
     fun updateUi(t: (InterfaceSettings) -> InterfaceSettings) = update { it.copy(ui = t(it.ui)) }
+    /** A change that spans more than one group of settings, made at once. */
+    fun updateAll(t: (SettingsState) -> SettingsState) = update(t)
     fun updateLibrary(t: (LibrarySettings) -> LibrarySettings) = update { it.copy(library = t(it.library)) }
     fun updateLyrics(t: (LyricsSettings) -> LyricsSettings) = update { it.copy(lyrics = t(it.lyrics)) }
 
@@ -1428,6 +1456,68 @@ fun migrateGlassStyle(saved: JsonElement): JsonElement {
         put("glassStyleVersion", JsonPrimitive(GLASS_STYLE_VERSION))
     }
     return JsonObject(root + ("ui" to JsonObject(movedUi)))
+}
+
+/** The settings the Material look changes, kept so turning it off gives them back as they were. */
+@Serializable
+data class MaterialSwitches(
+    val reduceBlur: Boolean,
+    val frostedTopEdge: Boolean,
+    val coverGlow: Boolean,
+    val solidSystemBars: Boolean,
+    val sheetStyle: SheetStyle,
+    val listBackground: ListBackground,
+    val pageButtons: PageButtons,
+    val dynamicColor: Boolean,
+    val colorFromArtwork: Boolean,
+    /** Saved before the Material look set the wavy seek bar; absent in older saves, where it was off. */
+    val wavySeekbar: Boolean = false,
+    /** Saved before the Material look gave dark theme its tinted surfaces; absent in older saves, the default (on). */
+    val pureBlack: Boolean = true,
+)
+
+/**
+ * [s] with the Material look turned [on] or off. On: solid fills instead of glass and blur, no
+ * frosted top edge or glow under the cover, solid system bars, sheets in the app's theme, plain
+ * page backgrounds, filled page buttons, the wavy seek bar (not in Lite mode), dark theme's
+ * tinted surfaces in place of pure black, and Material You's wallpaper colours throughout (the
+ * playing song's artwork no longer re-colours the app). The app draws Material 3 Expressive's
+ * shapes, colour and motion while it's on. Off: each of those back as it was.
+ */
+fun materialLookApplied(s: SettingsState, on: Boolean): SettingsState {
+    val ui = s.ui
+    val theme = s.theme
+    if (on) {
+        if (ui.materialLook) return s
+        val kept = MaterialSwitches(
+            reduceBlur = ui.reduceBlur, frostedTopEdge = ui.frostedTopEdge, coverGlow = ui.coverGlow,
+            solidSystemBars = ui.solidSystemBars, sheetStyle = ui.sheetStyle, listBackground = ui.listBackground,
+            pageButtons = ui.pageButtons, dynamicColor = theme.dynamicColor, colorFromArtwork = theme.colorFromArtwork,
+            wavySeekbar = ui.wavySeekbar, pureBlack = theme.pureBlack,
+        )
+        return s.copy(
+            // Dark theme's surfaces tinted with the scheme's colour, as Material 3 Expressive's are,
+            // rather than pure black with grey cards.
+            theme = theme.copy(dynamicColor = true, colorFromArtwork = false, pureBlack = false),
+            ui = ui.copy(
+                materialLook = true, materialSnapshot = kept,
+                reduceBlur = true, frostedTopEdge = false, coverGlow = false, solidSystemBars = true,
+                sheetStyle = SheetStyle.THEME, listBackground = ListBackground.PLAIN, pageButtons = PageButtons.ACCENT,
+                // Material 3 Expressive's wavy progress, unless Lite mode has motion pared back.
+                wavySeekbar = ui.wavySeekbar || !ui.liteMode,
+            ),
+        )
+    }
+    val kept = ui.materialSnapshot ?: return s.copy(ui = ui.copy(materialLook = false))
+    return s.copy(
+        theme = theme.copy(dynamicColor = kept.dynamicColor, colorFromArtwork = kept.colorFromArtwork, pureBlack = kept.pureBlack),
+        ui = ui.copy(
+            materialLook = false, materialSnapshot = null,
+            reduceBlur = kept.reduceBlur, frostedTopEdge = kept.frostedTopEdge, coverGlow = kept.coverGlow,
+            solidSystemBars = kept.solidSystemBars, sheetStyle = kept.sheetStyle, listBackground = kept.listBackground,
+            pageButtons = kept.pageButtons, wavySeekbar = kept.wavySeekbar,
+        ),
+    )
 }
 
 /** [ui] as Lite mode sets it ([on]) or as it's set without it. */

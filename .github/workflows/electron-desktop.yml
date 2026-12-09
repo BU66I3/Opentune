@@ -1,0 +1,118 @@
+# Builds NepTune for desktop (web/desktop: the web player in an Electron window) for Windows,
+# macOS and Linux, and keeps the installers as workflow artifacts. Run by hand with a tag, it
+# builds that tag as the app's version (versionName in app/build.gradle.kts) and attaches the
+# installers to its GitHub release, beside the Compose app's (desktop-release.yml).
+name: Electron desktop
+
+on:
+  push:
+    branches: [main]
+    paths: ['web/**', '.github/workflows/electron-desktop.yml']
+  pull_request:
+    paths: ['web/desktop/**', 'web/shared/**', 'web/extension/lib/**', '.github/workflows/electron-desktop.yml']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to attach the installers to, e.g. v1.2.0 (empty builds without publishing)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: electron-desktop-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            name: linux
+          - os: windows-latest
+            name: windows
+          - os: macos-latest
+            name: macos
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      # The installers carry the app's version, whatever package.json says.
+      - name: Version
+        shell: bash
+        run: |
+          v="$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          node -e "const f='web/desktop/package.json',p=JSON.parse(require('fs').readFileSync(f,'utf8'));p.version=process.argv[1];require('fs').writeFileSync(f,JSON.stringify(p,null,2)+'\n')" "$v"
+          echo "Building NepTune $v"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - run: pnpm install --frozen-lockfile
+        working-directory: web
+      - run: pnpm --filter @opentune/desktop typecheck && pnpm --filter @opentune/desktop test
+        working-directory: web
+      - run: pnpm --filter @opentune/desktop dist
+        working-directory: web
+        env:
+          DISCORD_APP_ID: ${{ vars.DISCORD_APP_ID || secrets.DISCORD_APP_ID }}
+          LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+          # Unsigned builds: no signing identity is looked for.
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neptune-desktop-${{ matrix.name }}
+          path: |
+            web/desktop/release/*.exe
+            web/desktop/release/*.dmg
+            web/desktop/release/*.AppImage
+            web/desktop/release/*.deb
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      # For the signing script and the public key the app carries.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          path: repo
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: neptune-desktop-*
+          path: installers
+          merge-multiple: true
+      - name: Checksums
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd installers
+          ls -la
+          sha256sum * > "NepTune-desktop-$TAG-SHA256SUMS.txt"
+      # The signature the app checks before it runs an update (docs/desktop-updates.md).
+      - name: Sign the list for in-app updates
+        env:
+          TAG: ${{ inputs.tag }}
+          DESKTOP_UPDATE_SIGNING_KEY: ${{ secrets.DESKTOP_UPDATE_SIGNING_KEY }}
+        run: repo/scripts/release/sign-update-sums.sh "installers/NepTune-desktop-$TAG-SHA256SUMS.txt" repo
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          cd installers
+          gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"

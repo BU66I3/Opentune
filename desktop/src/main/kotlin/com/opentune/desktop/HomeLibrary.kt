@@ -37,7 +37,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import com.opentune.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -170,7 +170,7 @@ internal fun HomePage(onOpen: (ShelfItem) -> Unit, onOpenAny: (Any) -> Unit) {
     ) {
         banners.forEach { b -> item(key = "banner:${b.id}") { DashboardBanner(b) } }
         if (recent.isNotEmpty()) item(key = "recents") {
-            SongGrid("Recents", recent.take(40), actions = {
+            SongGrid("Recents", recent.take(40), radio = true, actions = {
                 PageIconButton(Glyph.Shuffle, "Shuffle recents") { Player.playAll(recent.shuffled(), 0) }
             })
         }
@@ -196,7 +196,9 @@ internal fun HomePage(onOpen: (ShelfItem) -> Unit, onOpenAny: (Any) -> Unit) {
             loaded == null -> items(3, key = { "placeholder$it" }) { ShelfPlaceholder() }
             else -> {
                 itemsIndexed(loaded, key = { i, _ -> "yt$i" }) { i, shelf ->
-                    if (isSongShelf(shelf)) SongGrid(shelf.title, shelf.items.mapNotNull(Pages::songOf), subtitle = shelf.subtitle) else ShelfRow(shelf, onOpen)
+                    // Home's song shelves (Quick picks, Listen again) are loosely related: a song starts its own radio.
+                    if (isSongShelf(shelf)) SongGrid(shelf.title, shelf.items.mapNotNull(Pages::songOf), subtitle = shelf.subtitle, radio = true)
+                    else ShelfRow(shelf, onOpen, radio = true)
                 }
                 if (next != null || !extrasDone) item(key = "more") { ShelfPlaceholder() }
             }
@@ -287,10 +289,11 @@ internal fun rememberCardPlay(item: ShelfItem): (() -> Unit)? {
 /**
  * One of Home's rows of cards: its title and strapline, and its cards (an artist's round) that
  * scroll sideways under the page's arrows. A song plays from its card, with the rest of the row
- * after it; anything else opens, and plays from the button over its cover.
+ * after it, or its own radio when [radio] (see [playFromShelf]); anything else opens, and plays
+ * from the button over its cover.
  */
 @Composable
-internal fun ShelfRow(shelf: Pages.Shelf, onOpen: (ShelfItem) -> Unit) {
+internal fun ShelfRow(shelf: Pages.Shelf, onOpen: (ShelfItem) -> Unit, radio: Boolean = false) {
     val songs = remember(shelf) { shelf.items.mapNotNull(Pages::songOf) }
     val artists = shelf.items.isNotEmpty() && shelf.items.all { it.browseId?.startsWith("UC") == true }
     val kind = if (artists) ShelfKind.CIRCLE else ShelfKind.SQUARE
@@ -302,7 +305,7 @@ internal fun ShelfRow(shelf: Pages.Shelf, onOpen: (ShelfItem) -> Unit) {
                     CircleLockup(item, onOpen = { onOpen(item) }, line = item.subtitle.takeIf { it.isNotBlank() && it != "Artist" })
                 } else {
                     val song = Pages.songOf(item)
-                    val play = { if (song != null) Player.playAll(songs, songs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0)) else onOpen(item) }
+                    val play = { if (song != null) playFromShelf(songs, songs.indexOfFirst { it.videoId == song.videoId }.coerceAtLeast(0), radio) else onOpen(item) }
                     SquareLockup(item, onOpen = play, song = song, onPlay = if (song != null) play else rememberCardPlay(item))
                 }
             }
@@ -316,8 +319,8 @@ internal fun ShelfPlaceholder() = ShelfSkeleton(ShelfKind.SQUARE)
 
 /** Songs as four rows that scroll sideways in columns, each with its cover, title, artist and ⋮ menu. */
 @Composable
-internal fun SongGrid(title: String, songs: List<Song>, rows: Int = 4, subtitle: String? = null, actions: (@Composable () -> Unit)? = null) {
-    TrackShelf(title, songs, rows = rows, subtitle = subtitle, actions = actions)
+internal fun SongGrid(title: String, songs: List<Song>, rows: Int = 4, subtitle: String? = null, radio: Boolean = false, actions: (@Composable () -> Unit)? = null) {
+    TrackShelf(title, songs, rows = rows, subtitle = subtitle, actions = actions, radio = radio)
 }
 
 /**
@@ -335,9 +338,10 @@ private fun TopPicks(mixes: List<DailyMixes.Mix>, most: List<ShelfItem>, onOpenM
                 is DailyMixes.Mix -> MixCard(pick, onOpen = { onOpenMix(pick) })
                 is ShelfItem -> {
                     val song = Pages.songOf(pick)
+                    // The songs played most aren't related to each other: one starts its own radio.
                     val play = {
                         val at = songs.indexOfFirst { it.videoId == pick.videoId }
-                        if (at >= 0) Player.playAll(songs, at)
+                        if (at >= 0) playFromShelf(songs, at, radio = true)
                     }
                     SquareLockup(pick.copy(subtitle = "Played most • ${pick.subtitle}"), onOpen = play, song = song, onPlay = play)
                 }
@@ -765,13 +769,13 @@ private fun rememberPlaylistCards(
         buildList {
             add(LibCard("new", "New playlist", "Start one here", null, onOpen = onNew, art = newArt))
             add(LibCard("liked", "Liked songs", "Playlist • ${songCount(liked.size)}", null, onOpen = { onShelf(Shelf.LIKED) },
-                onPlay = { Player.playAll(liked, 0) }.takeIf { liked.isNotEmpty() }, art = likedArt))
+                onPlay = { Player.playAll(liked, 0, source = "Liked songs") }.takeIf { liked.isNotEmpty() }, art = likedArt))
             entries.forEach { e ->
                 when (e) {
                     is LibPlaylist.Local -> {
                         val p = e.playlist
                         add(LibCard("local:${p.id}", p.name, "Playlist • ${songCount(p.songs.size)}", p.covers.firstOrNull(), onOpen = { onPlaylist(p.id) },
-                            onPlay = { Player.playAll(p.songs.map { it.toSong() }, 0) }.takeIf { p.songs.isNotEmpty() }, art = { m -> Mosaic(p.covers, m, RoundedCornerShape(0.dp)) }))
+                            onPlay = { Player.playAll(p.songs.map { it.toSong() }, 0, source = p.name) }.takeIf { p.songs.isNotEmpty() }, art = { m -> Mosaic(p.covers, m, RoundedCornerShape(0.dp)) }))
                     }
                     is LibPlaylist.OnAccount -> {
                         val p = e.item
@@ -802,8 +806,8 @@ private fun LibHead(title: String, songs: List<Song>, line: String? = null, extr
         }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
             extra?.invoke()
-            PageRoundButton(Glyph.Shuffle, "Shuffle $title", size = 52.dp, enabled = songs.isNotEmpty()) { Player.playAll(songs.shuffled(), 0) }
-            PageRoundButton(Glyph.Play, "Play $title", solid = true, size = 52.dp, iconSize = 28.dp, enabled = songs.isNotEmpty()) { Player.playAll(songs, 0) }
+            PageRoundButton(Glyph.Shuffle, "Shuffle $title", size = 52.dp, enabled = songs.isNotEmpty()) { Player.playAll(songs.shuffled(), 0, source = title) }
+            PageRoundButton(Glyph.Play, "Play $title", solid = true, size = 52.dp, iconSize = 28.dp, enabled = songs.isNotEmpty()) { Player.playAll(songs, 0, source = title) }
         }
     }
 }
@@ -884,7 +888,7 @@ internal fun LibraryHome(onShelf: (Shelf) -> Unit, onPlaylist: (String) -> Unit,
                 }
             }
             if (recent.isNotEmpty()) section("recent") {
-                TrackShelf("Recently played", recent, onSeeAll = { onShelf(Shelf.RECENT) })
+                TrackShelf("Recently played", recent, onSeeAll = { onShelf(Shelf.RECENT) }, radio = true)
             }
         },
     )

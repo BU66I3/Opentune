@@ -1,5 +1,8 @@
 package com.opentune.ui.browse
 
+import com.opentune.ui.theme.AppShapes
+import androidx.compose.foundation.shape.CircleShape
+
 import com.opentune.ui.components.tipAnchor
 import com.opentune.ui.pageBleed
 import com.opentune.ui.pageBox
@@ -136,6 +139,12 @@ class SongActions(
     val isSounding: Boolean = false,
     /** Shuffle with similar songs mixed in: a long press on Shuffle. */
     val smartShuffle: (List<Song>, String?) -> Unit = { songs, source -> playAll(songs, 0, true, source) },
+    /**
+     * A song on its own, with its radio after it: for a song from a row of songs that only sit
+     * together loosely (Recently played, Listening history), whose neighbours have nothing to do with it.
+     * Song, "Playing from" label.
+     */
+    val playSong: (Song, String?) -> Unit = { song, source -> playAll(listOf(song), 0, false, source) },
 )
 
 /** The same actions, with [onPlay] told each time something on the page starts playing. */
@@ -148,6 +157,7 @@ internal fun SongActions.alsoOnPlay(onPlay: () -> Unit): SongActions = SongActio
     playNext = playNext,
     addToQueue = addToQueue,
     smartShuffle = { songs, source -> onPlay(); smartShuffle(songs, source) },
+    playSong = { song, source -> onPlay(); playSong(song, source) },
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -568,6 +578,45 @@ internal enum class ListOrder(val label: String) {
     RECENT("Recently added"),
     A_TO_Z("Alphabetical (A to Z)"),
     Z_TO_A("Alphabetical (Z to A)"),
+    /** By artist, each artist's songs by album, then in the list's own order. */
+    ARTIST("Artist"),
+    /** By album name, each album's songs in the list's own order. */
+    ALBUM("Album"),
+    /** Newest release first, by the year of each song's album; songs with no year come last. */
+    RELEASE("Release date"),
+}
+
+/**
+ * [items] in this order where it is one that groups by artist, album or release; as they
+ * are for the others, which each page sorts its own way. Ties keep the list's own order.
+ */
+internal fun <T> ListOrder.grouped(items: List<T>, years: Map<String, Int>, song: (T) -> com.opentune.data.model.Song): List<T> {
+    fun key(s: String?) = s?.trim()?.lowercase()?.takeIf(String::isNotEmpty)
+    // Blank names go last; String comparison alone would put them first.
+    val byName = Comparator<String?> { a, b -> when { a == b -> 0; a == null -> 1; b == null -> -1; else -> a.compareTo(b) } }
+    return when (this) {
+        ListOrder.ARTIST -> items.sortedWith(compareBy(byName) { t: T -> key(song(t).artist) }.thenBy(byName) { t: T -> key(song(t).albumName) })
+        ListOrder.ALBUM -> items.sortedWith(compareBy(byName) { t: T -> key(song(t).albumName) })
+        ListOrder.RELEASE -> items.sortedWith(
+            compareByDescending<T> { song(it).albumId?.let(years::get)?.takeIf { y -> y > 0 } ?: Int.MIN_VALUE }
+                .thenBy(byName) { key(song(it).albumName) },
+        )
+        else -> items
+    }
+}
+
+/**
+ * The album years known so far, looking up those [songs] need while [order] is by release date.
+ * The list sorts again as each one arrives.
+ */
+@Composable
+internal fun rememberReleaseYears(order: ListOrder, songs: List<com.opentune.data.model.Song>): Map<String, Int> {
+    val years by com.opentune.data.library.ReleaseYears.known.collectAsState()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(order, songs) {
+        if (order == ListOrder.RELEASE) com.opentune.data.library.ReleaseYears.load(context, songs.map { it.albumId })
+    }
+    return years
 }
 
 /**
@@ -641,7 +690,7 @@ internal fun ListSortMenu(
             androidx.compose.ui.layout.Layout(
                 content = {
                     androidx.compose.material3.Surface(
-                        shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp),
+                        shape = AppShapes.extraLarge,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         tonalElevation = 0.dp,
                         shadowElevation = 8.dp,
@@ -666,6 +715,9 @@ internal fun ListSortMenu(
                                                 ListOrder.DEFAULT -> ImageVector.vectorResource(AppIcons.Reorder)
                                                 ListOrder.RECENT -> ImageVector.vectorResource(AppIcons.History)
                                                 ListOrder.A_TO_Z, ListOrder.Z_TO_A -> ImageVector.vectorResource(AppIcons.SortByAlpha)
+                                                ListOrder.ARTIST -> ImageVector.vectorResource(AppIcons.Person)
+                                                ListOrder.ALBUM -> ImageVector.vectorResource(AppIcons.Album)
+                                                ListOrder.RELEASE -> ImageVector.vectorResource(AppIcons.Update)
                                             },
                                             null,
                                             Modifier.size(20.dp),
@@ -759,7 +811,7 @@ internal fun ListHero(
                 .padding(top = 64.dp, start = 28.dp, end = 20.dp, bottom = 24.dp + footPadding),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val frame = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)
+            val frame = AppShapes.medium
             Box(
                 Modifier.fillMaxWidth().widthIn(max = SIDE_COVER_MAX).aspectRatio(1f)
                     .shadow(22.dp, frame, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
@@ -781,7 +833,7 @@ internal fun ListHero(
         ) {
             val side = (maxWidth * ROW_COVER_SHARE).coerceIn(ROW_COVER_MIN, ROW_COVER_MAX)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                val frame = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)
+                val frame = AppShapes.medium
                 Box(
                     Modifier.size(side)
                         .shadow(22.dp, frame, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
@@ -838,7 +890,7 @@ internal fun ListHero(
                 .padding(top = 64.dp, start = 24.dp, end = 24.dp, bottom = footPadding),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            val frame = androidx.compose.foundation.shape.RoundedCornerShape(18.dp)
+            val frame = AppShapes.medium
             Box(
                 Modifier.fillMaxWidth(FRAMED_COVER_WIDTH).aspectRatio(1f)
                     .shadow(22.dp, frame, ambientColor = Color.Black.copy(alpha = 0.3f), spotColor = Color.Black.copy(alpha = 0.3f))
@@ -1089,7 +1141,7 @@ internal fun ListSearchField(query: String, onQuery: (String) -> Unit, onClear: 
     val focus = remember { androidx.compose.ui.focus.FocusRequester() }
     LaunchedEffect(autoFocus) { if (autoFocus) runCatching { focus.requestFocus() } }
     Row(
-        modifier.fillMaxWidth().height(SEARCH_FIELD_HEIGHT).clip(androidx.compose.foundation.shape.RoundedCornerShape(20.dp))
+        modifier.fillMaxWidth().height(SEARCH_FIELD_HEIGHT).clip(AppShapes.large)
             .background(colors.surfaceContainerHigh.copy(alpha = 0.85f)).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1384,7 +1436,8 @@ fun CollectionScreen(
             pageActions.alsoOnPlay { com.opentune.data.history.ListenedCollections.played(browseId, c.title, c.subtitle, c.thumbnailUrl) }
         } ?: pageActions
     }
-    val shown = remember(loaded, query, order, removed) {
+    val years = rememberReleaseYears(order, loaded?.songs.orEmpty())
+    val shown = remember(loaded, query, order, removed, years.takeIf { order == ListOrder.RELEASE }) {
         val songs = loaded?.songs.orEmpty().filter { it.videoId !in removed }
         val q = query.trim()
         val found = if (q.isEmpty()) songs else songs.filter { it.title.contains(q, ignoreCase = true) || it.artist.contains(q, ignoreCase = true) }
@@ -1393,6 +1446,7 @@ fun CollectionScreen(
             ListOrder.RECENT -> found.asReversed()
             ListOrder.A_TO_Z -> found.sortedBy { it.title.lowercase() }
             ListOrder.Z_TO_A -> found.sortedByDescending { it.title.lowercase() }
+            else -> order.grouped(found, years) { it }
         }
     }
     com.opentune.ui.components.PreloadCandidates("collection:$browseId", shown.take(3))
@@ -1499,7 +1553,7 @@ fun CollectionScreen(
                                             Placeholder(Modifier.padding(top = 10.dp).width(140.dp).height(16.dp))
                                             Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                                                 Placeholder(Modifier.size(56.dp), androidx.compose.foundation.shape.CircleShape)
-                                                Placeholder(Modifier.weight(1f).height(56.dp), androidx.compose.foundation.shape.RoundedCornerShape(28.dp))
+                                                Placeholder(Modifier.weight(1f).height(56.dp), CircleShape)
                                                 if (showSave) Placeholder(Modifier.size(56.dp), androidx.compose.foundation.shape.CircleShape)
                                             }
                                             Spacer(Modifier.height(16.dp))
@@ -1588,7 +1642,7 @@ fun CollectionScreen(
                                     shownCount += COLLECTION_PAGE_SIZE
                                 }
                                 Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                                    androidx.compose.material3.CircularProgressIndicator()
+                                    com.opentune.ui.theme.AppLoading()
                                 }
                             }
 

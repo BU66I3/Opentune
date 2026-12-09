@@ -1,0 +1,190 @@
+# Ships the next version when the Discord server reaches its member goal.
+#
+# Every hour, and on every push to main or DEV_BRANCH, it reads the server's member count from the public invite (no
+# token needed). Once the count reaches GOAL it:
+#   1. merges the development branch (DEV_BRANCH) into main, so every
+#      addition goes out, bumps app/build.gradle.kts to VERSION, and pushes that
+#      commit as the tag v<VERSION> and the branch release-<VERSION>. Main
+#      only takes pull requests, and this workflow's token can't skip that
+#      rule, so main itself is left for you to bump by merging that branch.
+#   2. runs the Release workflow on the tag (phone, TV and watch APKs), and
+#      waits for it,
+#   3. then builds the Compose desktop app, the Electron desktop app and the
+#      iPhone app from the tag and attaches them to the release,
+#   4. updates the website, and turns itself off.
+#
+# Release notes are picked up the usual way if they are on main by then:
+# docs/releases/<VERSION>.md for the GitHub release, and the fastlane
+# changelog for the new versionCode. Without the first, GitHub writes notes.
+name: Discord milestone release
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  # GitHub's scheduler can skip hours, so every push to main or the development branch
+  # looks too. Below the goal that's one request and a few seconds.
+  push:
+    branches: [main, fix/crossfade-automix]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: discord-milestone
+  cancel-in-progress: false
+
+env:
+  INVITE: aqGA9ekG2H
+  GOAL: 1000
+  VERSION: 1.2.0
+  # Where new work lands; the release takes all of it.
+  DEV_BRANCH: fix/crossfade-automix
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Member count
+        id: count
+        run: |
+          set -euo pipefail
+          if ! body="$(curl -fsS --retry 3 --max-time 20 "https://discord.com/api/v10/invites/$INVITE?with_counts=true")"; then
+            echo "::warning::Could not read the invite. Is discord.gg/$INVITE still valid?"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          members="$(jq -r '.approximate_member_count // empty' <<< "$body")"
+          if [ -z "$members" ]; then
+            echo "::warning::The invite answered without a member count."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$members of $GOAL members."
+          echo "### $members of $GOAL members" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$members" -ge "$GOAL" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Already released or running?
+        id: state
+        if: steps.count.outputs.ready == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$VERSION" > /dev/null 2>&1; then
+            echo "v$VERSION is already released."
+            echo "released=true" >> "$GITHUB_OUTPUT"
+            echo "go=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          running=0
+          for status in queued in_progress; do
+            n="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=workflow_dispatch&status=$status" --jq '.total_count')"
+            running=$((running + n))
+          done
+          if [ "$running" -gt 0 ]; then
+            echo "A Release run started by hand is still going; trying again next hour."
+            echo "go=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.state.outputs.go == 'true'
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Tag v${{ env.VERSION }}
+        if: steps.state.outputs.go == 'true'
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" > /dev/null; then
+            echo "The tag v$VERSION is already there; releasing it as it is."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # Everything on the development branch goes into the release, also what was added
+          # after main last took it. If the two can't be merged on their own, nothing is released.
+          git fetch --quiet origin "$DEV_BRANCH"
+          if ! git merge --no-edit -m "Merge $DEV_BRANCH for $VERSION" FETCH_HEAD; then
+            git merge --abort || true
+            echo "::error::$DEV_BRANCH doesn't merge into main on its own. Merge it by hand, then run this workflow again."
+            exit 1
+          fi
+          git merge-base --is-ancestor FETCH_HEAD HEAD
+          echo "Releasing main with $DEV_BRANCH at $(git rev-parse --short FETCH_HEAD)." >> "$GITHUB_STEP_SUMMARY"
+          file=app/build.gradle.kts
+          current="$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' "$file" | head -n 1)"
+          if [ "$current" != "$VERSION" ]; then
+            code="$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' "$file" | head -n 1)"
+            sed -i "s/versionCode = $code/versionCode = $((code + 1))/; s/versionName = \"$current\"/versionName = \"$VERSION\"/" "$file"
+            git diff --stat
+            git commit -am "Release NepTune $VERSION: the Discord server reached $GOAL members"
+          fi
+          git push origin "HEAD:refs/tags/v$VERSION"
+          git push origin "HEAD:refs/heads/release-$VERSION" || echo "::warning::Could not push the branch release-$VERSION."
+
+      - name: Release, then every other build
+        if: steps.state.outputs.go == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          tag="v$VERSION"
+          # Starts a workflow and prints the id of the run it made.
+          start() {
+            local wf="$1" ref="$2" since id=""
+            shift 2
+            since="$(date -u -d '-1 minute' +%Y-%m-%dT%H:%M:%SZ)"
+            # Newer gh prints the new run's address here; it would end up in the id this prints.
+            gh workflow run "$wf" --ref "$ref" "$@" > /dev/null || return 1
+            for _ in $(seq 1 30); do
+              sleep 10
+              id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?event=workflow_dispatch&created=%3E%3D$since" --jq '.workflow_runs[0].id // empty')"
+              [ -n "$id" ] && break
+            done
+            [ -n "$id" ] || { echo "::error::$wf did not start." >&2; return 1; }
+            echo "- $wf: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id" >> "$GITHUB_STEP_SUMMARY"
+            echo "$id"
+          }
+
+          # Android phone, TV and watch APKs; this also creates the release.
+          id="$(start release.yml "$tag")" || exit 1
+          if ! gh run watch "$id" --exit-status --interval 60 > /dev/null; then
+            echo "::error::Release failed, so nothing else was built."
+            exit 1
+          fi
+
+          # Both desktop apps and the iPhone app, side by side, onto the new release.
+          failed=0
+          ids=()
+          for wf in desktop-release.yml electron-desktop.yml ios.yml; do
+            if one="$(start "$wf" main -f tag="$tag")"; then ids+=("$wf:$one"); else failed=1; fi
+          done
+          for pair in "${ids[@]}"; do
+            if ! gh run watch "${pair#*:}" --exit-status --interval 60 > /dev/null; then
+              echo "::error::${pair%%:*} failed."
+              failed=1
+            fi
+          done
+
+          # The website's download buttons and SideStore source, from what's attached now.
+          start pages.yml main > /dev/null || failed=1
+          echo "$tag is out. Merge release-$VERSION into main so main says $VERSION too." >> "$GITHUB_STEP_SUMMARY"
+          exit "$failed"
+
+      # Off once it has fired, also when the release failed: a failed release
+      # is fixed by hand, not by building it again every hour.
+      - name: Turn this check off
+        if: always() && (steps.state.outputs.go == 'true' || steps.state.outputs.released == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable discord-milestone.yml

@@ -1,9 +1,15 @@
 import { Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { isDesktop, onDesktopCommand } from '@/desktop/desktop';
+import { PhoneSignInDialog } from '@/desktop/PhoneSignIn';
+import { usePlayer } from '@/state/player';
 import { lazyRecovering } from '@/lib/staleBuild';
 import { Toaster } from '@/components/Toast';
 import '@/together/room';
 import { useDiscordPresence } from '@/playback/discordPresence';
+import { useLastFmScrobbler } from '@/desktop/lastfm';
+import { useUpdateAnnouncer } from '@/desktop/updates';
 import { startHistoryReporting } from '@/playback/historyReporting';
+import { startListenLearning } from '@/playback/listens';
 import { Outlet, useLocation, useNavigationType } from 'react-router';
 import { PrefetchLink } from '@/components/PrefetchLink';
 import { config } from '@/config';
@@ -27,6 +33,7 @@ import { AccountSyncAsk } from './AccountSyncAsk';
 import { initConnect } from '@/connect/connect';
 import { ShortcutsHelp } from './ShortcutsHelp';
 import { Sidebar } from './Sidebar';
+import { TitleBar } from './TitleBar';
 
 const mobile = isMobileBrowser();
 
@@ -121,10 +128,14 @@ export function AppShell() {
   useKeyboardShortcuts();
   useNowPlayingTitle();
   useDiscordPresence();
+  useLastFmScrobbler();
+  useUpdateAnnouncer();
   usePageScroll();
   const edge = useScrollEdge();
   // Plays into the account's YouTube Music history (Settings › Share Listening Activity).
   useEffect(() => startHistoryReporting(), []);
+  // How each song ends (let play, skipped) teaches the queue's choices, kept in this browser (reco/).
+  useEffect(() => startListenLearning(), []);
   // Connect: this browser among the person's own devices (Settings › Your devices).
   useEffect(() => initConnect(), []);
   // The sources the owner publishes ("Added by admin"), folded into the listener's list.
@@ -134,6 +145,17 @@ export function AppShell() {
     document.addEventListener('visibilitychange', refresh);
     return () => { clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
   }, []);
+  // The desktop app's tray menu: play/pause, next and previous, as the player's own buttons do.
+  useEffect(
+    () =>
+      onDesktopCommand((command) => {
+        const player = usePlayer.getState();
+        if (command === 'play-pause') player.togglePlay();
+        else if (command === 'next') player.next();
+        else player.previous();
+      }),
+    [],
+  );
   const extension = useExtension();
   // Locked behind the setup popup until the extension is in and allowed.
   const { locked, gate } = useAllowGate();
@@ -223,7 +245,7 @@ export function AppShell() {
         {/* The page scrolls under the fixed sidebar and the floating player. */}
         <main
           id="scrollable-page"
-          className="absolute inset-0 overflow-x-hidden overflow-y-auto pl-(--web-navigation-width) [scrollbar-gutter:stable] data-tint:bg-(--page-tint) data-tint:transition-[background-color] data-tint:duration-300 data-tint:ease-in max-sm:pt-(--mobile-top-bar-height) max-sm:pl-0"
+          className="absolute inset-0 overflow-x-hidden overflow-y-auto pt-(--title-bar-height) pl-(--web-navigation-width) [scrollbar-gutter:stable] data-tint:bg-(--page-tint) data-tint:transition-[background-color] data-tint:duration-300 data-tint:ease-in max-sm:pt-[calc(var(--mobile-top-bar-height)+var(--title-bar-height))] max-sm:pl-0"
         >
           {/* Clears the floating pill: its height, its offset, and some air. */}
           <div data-shift="page" className="min-h-full pb-[calc(var(--player-pill-height)+var(--player-bottom-offset)+40px)]">
@@ -241,6 +263,7 @@ export function AppShell() {
         <RoomNotice />
         <Toaster />
         <ShortcutsHelp />
+        <TitleBar />
       </div>
       {banner}
       {(fullScreen || playerUp) && (
@@ -249,6 +272,7 @@ export function AppShell() {
         </Suspense>
       )}
       {gate ?? <AccountSyncAsk />}
+      {isDesktop && <PhoneSignInDialog />}
     </div>
   );
 }

@@ -66,7 +66,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
+import com.opentune.ui.theme.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -195,6 +195,7 @@ fun DesktopApp(startPanel: SidePanel? = null, startAccountMenu: Boolean = false,
                     t.join(target.code, t.savedName.ifBlank { com.opentune.data.account.AccountStore.account.value?.name.orEmpty() }.ifBlank { "Listener" })
                     go(Page(Tab.TOGETHER))
                 }
+                is DeepLinks.Target.Connect -> DesktopConnect.requestJoinFromLink(target.group)
             }
         }
     }
@@ -267,6 +268,30 @@ fun DesktopApp(startPanel: SidePanel? = null, startAccountMenu: Boolean = false,
                     label = "fold",
                 )
                 val haze = rememberHazeState()
+                val pendingConnect by DesktopConnect.pendingLink.collectAsState()
+                val currentConnectGroup by DesktopConnect.group.collectAsState()
+                if (pendingConnect != null) {
+                    val code = pendingConnect!!.tag.take(8).uppercase()
+                    val replacing = currentConnectGroup != null
+                    androidx.compose.material3.AlertDialog(
+                        onDismissRequest = DesktopConnect::dismissPendingLink,
+                        title = { Text("Pair with a Connect group?") },
+                        text = {
+                            Text(
+                                buildString {
+                                    append("A link asked this computer to join Connect group $code. Only continue if you opened this link from one of your own devices.")
+                                    if (replacing) append("\n\nPairing will unpair this computer from its current group.")
+                                },
+                            )
+                        },
+                        confirmButton = {
+                            TextButton(onClick = DesktopConnect::confirmPendingLink) { Text("Pair") }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = DesktopConnect::dismissPendingLink) { Text("Cancel") }
+                        },
+                    )
+                }
                 // Behind the whole window, so the see-through sidebar and side column take its colour
                 // as well as the page; a source for the top bar's blur under the page's own.
                 Box(Modifier.fillMaxSize().hazeSource(haze, zIndex = 0f)) { WindowBackdrop(song?.thumbnailUrl, clear) }
@@ -370,8 +395,11 @@ fun DesktopApp(startPanel: SidePanel? = null, startAccountMenu: Boolean = false,
                 }
 
                 NoticePill(Modifier.align(Alignment.BottomCenter).padding(bottom = 28.dp))
-                // A newer release, until it's closed for that version (Updates).
-                UpdateBanner(Modifier.align(Alignment.TopCenter).padding(top = 56.dp))
+                // A newer release, until it's closed for that version (Updates); it opens Settings → About.
+                UpdateBanner(Modifier.align(Alignment.TopCenter).padding(top = 56.dp)) {
+                    ChromeSettingsJump.about.value = true
+                    go(Page(Tab.SETTINGS))
+                }
                 if (helpOpen) ShortcutsDialog { helpOpen = false }
                 CommentsHost()
                 // Where no keyring answered: asked once how to keep sign-ins.

@@ -15,6 +15,8 @@ on:
   push:
     tags: ["v*"]
     branches: [main]
+  # Run on main, it releases main's versionName (used by discord-milestone.yml).
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -99,7 +101,7 @@ jobs:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          for apk in app/build/outputs/apk/release/*.apk tv/build/outputs/apk/release/*.apk; do
+          for apk in app/build/outputs/apk/release/*.apk tv/build/outputs/apk/release/*.apk wear/build/outputs/apk/release/*.apk; do
             certificate="$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")"
             printf '%s\n' "$certificate" | grep -F 'Signer #1 certificate SHA-256 digest: 23e77142d7f0ae4d65e5e5a3dccb8e735c0042e93ffd29ab5fafe2521ab5d5a2'
             "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk" | sed -n '1p' > "$RUNNER_TEMP/apk-version.txt"
@@ -114,10 +116,12 @@ jobs:
           mkdir dist
           for f in app/build/outputs/apk/release/*.apk; do
             abi=$(basename "$f" .apk | sed -e 's/^app-//' -e 's/-release$//')
-            cp "$f" "dist/OpenTune-${TAG}-${abi}.apk"
+            cp "$f" "dist/NepTune-${TAG}-${abi}.apk"
           done
           # The TV app is its own APK, for Android TV and Google TV.
-          cp tv/build/outputs/apk/release/tv-release.apk "dist/OpenTune-TV-${TAG}.apk"
+          cp tv/build/outputs/apk/release/tv-release.apk "dist/NepTune-TV-${TAG}.apk"
+          # The watch app, for Wear OS 3 and newer.
+          cp wear/build/outputs/apk/release/wear-release.apk "dist/NepTune-Wear-${TAG}.apk"
           (cd dist && sha256sum *.apk > SHA256SUMS.txt)
 
       - name: GitHub release
@@ -128,9 +132,9 @@ jobs:
         # From main this also creates the tag, on the commit that was built.
         run: |
           if [ -f "docs/releases/${TAG#v}.md" ]; then
-            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "OpenTune $TAG" --notes-file "docs/releases/${TAG#v}.md"
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "NepTune $TAG" --notes-file "docs/releases/${TAG#v}.md"
           else
-            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "OpenTune $TAG" --generate-notes
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "NepTune $TAG" --generate-notes
           fi
 
       - name: Remove signing material

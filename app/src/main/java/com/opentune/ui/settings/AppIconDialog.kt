@@ -1,5 +1,7 @@
 package com.opentune.ui.settings
 
+import com.opentune.ui.theme.AppShapes
+
 import android.content.ComponentName
 import android.content.Context
 import android.content.pm.PackageManager
@@ -38,7 +40,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.vectorResource
 import com.opentune.ui.theme.AppIcons
 
-internal enum class AppIcon(val title: String, val resource: Int) {
+internal enum class AppIcon(
+    val title: String,
+    val resource: Int,
+) {
     // The names are the launcher aliases in the manifest: kept as they are so a choice made
     // before carries over, whatever each is called on screen now.
     Classic("Classic", R.mipmap.ic_launcher),
@@ -60,12 +65,29 @@ internal enum class AppIcon(val title: String, val resource: Int) {
     }
 }
 
+/**
+ * Icons no longer offered. Their launcher aliases stay in the manifest, drawn with Classic's icon,
+ * so a phone that had one picked doesn't lose its launcher entry with the update.
+ */
+internal val RETIRED_ICONS = listOf("Kitty", "Chef", "Ember", "Sleepy", "Bunny", "Skull")
+
+private fun retiredComponent(context: Context, name: String) = ComponentName(context, "${context.packageName}.icon.$name")
+
+/** At start: a phone still on a retired icon moves to Classic. */
+internal fun retireAppIcons(context: Context) {
+    val pm = context.packageManager
+    val onRetired = RETIRED_ICONS.any {
+        runCatching { pm.getComponentEnabledSetting(retiredComponent(context, it)) }.getOrNull() == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+    }
+    if (onRetired) runCatching { selectAppIcon(context, AppIcon.Classic) }
+}
+
 /** Enable the new alias first. MainActivity itself is never disabled or restarted. */
 internal fun selectAppIcon(context: Context, choice: AppIcon) {
     val pm = context.packageManager
     pm.setComponentEnabledSetting(choice.component(context), PackageManager.COMPONENT_ENABLED_STATE_ENABLED, PackageManager.DONT_KILL_APP)
-    AppIcon.entries.filter { it != choice }.forEach {
-        pm.setComponentEnabledSetting(it.component(context), PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
+    (AppIcon.entries.filter { it != choice }.map { it.component(context) } + RETIRED_ICONS.map { retiredComponent(context, it) }).forEach {
+        pm.setComponentEnabledSetting(it, PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP)
     }
     // The icon's shortcuts belong to the launcher entry: they move to the new one.
     com.opentune.ui.LauncherShortcuts.update(context, force = true)
@@ -96,7 +118,7 @@ internal fun AppIconDialog(onDismiss: () -> Unit) {
                         val ring by animateColorAsState(if (chosen) MaterialTheme.colorScheme.primary else Color.Transparent, label = "iconRing")
                         val scale by animateFloatAsState(if (chosen) 1f else 0.92f, spring(dampingRatio = 0.7f, stiffness = 500f), label = "iconScale")
                         Column(
-                            Modifier.weight(1f).clip(RoundedCornerShape(20.dp)).semantics { this.selected = chosen }
+                            Modifier.weight(1f).clip(AppShapes.large).semantics { this.selected = chosen }
                                 .clickable(role = Role.RadioButton) {
                                     runCatching { selectAppIcon(context, icon) }.onSuccess { selected = icon; error = null }
                                         .onFailure { error = "Couldn't change the launcher icon. Try again." }
@@ -104,8 +126,8 @@ internal fun AppIconDialog(onDismiss: () -> Unit) {
                                 .padding(vertical = 8.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            Box(Modifier.size(84.dp).border(2.5.dp, ring, RoundedCornerShape(26.dp)).padding(6.dp), contentAlignment = Alignment.Center) {
-                                Image(bitmap, icon.title, Modifier.fillMaxSize().then(if (chosen) Modifier.clip(RoundedCornerShape(20.dp)) else Modifier).graphicsLayer { scaleX = scale; scaleY = scale })
+                            Box(Modifier.size(84.dp).border(2.5.dp, ring, AppShapes.large).padding(6.dp), contentAlignment = Alignment.Center) {
+                                Image(bitmap, icon.title, Modifier.fillMaxSize().then(if (chosen) Modifier.clip(AppShapes.large) else Modifier).graphicsLayer { scaleX = scale; scaleY = scale })
                                 if (chosen) Box(
                                     Modifier.align(Alignment.BottomEnd).offset(x = 6.dp, y = 6.dp).size(24.dp).clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.primary),

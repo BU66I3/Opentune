@@ -1,5 +1,7 @@
 package com.opentune.ui.settings
 
+import com.opentune.ui.theme.AppShapes
+
 import android.content.Intent
 import android.content.pm.PackageManager
 import androidx.compose.animation.AnimatedContent
@@ -104,7 +106,9 @@ fun LinkDeviceScreen(
                 com.opentune.ui.remote.RemoteCodes.pending.value = text.trim()
                 onRemote()
             }
-            com.opentune.data.remote.ScannedCode.OTHER_NEPTUNE -> com.opentune.ui.Links.receive(view)
+            // A watch's or TV's devices code asks to add it; any other NepTune link opens.
+            com.opentune.data.remote.ScannedCode.OTHER_NEPTUNE ->
+                if (!com.opentune.ui.account.PairingLinks.receive(view)) com.opentune.ui.Links.receive(view)
             com.opentune.data.remote.ScannedCode.NOT_NEPTUNE ->
                 if (com.opentune.ui.Links.parse(text) != null) com.opentune.ui.Links.receive(view)
                 else Pills.error("That isn't a NepTune code. On the TV, open Settings, then Account, and choose Sign in to show one.", context)
@@ -177,7 +181,7 @@ fun LinkDeviceScreen(
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(AppShapes.small)
                                         .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.1f))
                                         .padding(horizontal = 10.dp, vertical = 6.dp),
                                 )
@@ -300,7 +304,7 @@ private fun DeviceTile(target: LinkTarget, selected: Boolean, modifier: Modifier
     Column(
         modifier
             .graphicsLayer { scaleX = press; scaleY = press }
-            .clip(RoundedCornerShape(22.dp))
+            .clip(AppShapes.large)
             .background(fill)
             .clickable(interaction, indication = null, role = Role.Tab) { haptics.tick(); onClick() }
             .semantics { this.selected = selected }
@@ -320,7 +324,7 @@ private fun DeviceCard(title: String, about: String, compact: Boolean = false, c
         Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(28.dp))
+            .clip(AppShapes.extraLarge)
             .background(MaterialTheme.colorScheme.surfaceContainer)
             .padding(horizontal = 20.dp, vertical = if (compact) 18.dp else 22.dp),
         verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 4.dp),
@@ -370,7 +374,7 @@ private fun Note(icon: ImageVector, text: String) {
         Modifier
             .fillMaxWidth()
             .padding(top = 16.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .clip(AppShapes.medium)
             .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f))
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.Top,

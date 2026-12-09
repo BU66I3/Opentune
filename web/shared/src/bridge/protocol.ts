@@ -16,7 +16,25 @@ export const BRIDGE_CHANNEL = 'opentune-bridge';
 export const EVENTS_PORT = 'opentune-events';
 
 /** What the installed extension can do; `ping` reports it. */
-export type Capability = 'yt' | 'yt.auth' | 'yt.stats' | 'addon' | 'lyrics' | 'spotify' | 'discord' | 'discord.phone';
+export type Capability =
+  | 'yt'
+  | 'yt.auth'
+  | 'yt.stats'
+  | 'addon'
+  | 'lyrics'
+  | 'spotify'
+  | 'discord'
+  | 'discord.phone'
+  /** The desktop app: YouTube Music sign-in by scanning a code with the phone (`desktop.phoneSignIn`). */
+  | 'desktop.phone'
+  /** The desktop app: where sign-ins are kept (`desktop.vault`). */
+  | 'desktop.vault'
+  /** Discord presence through the Discord app on this computer, with no account token. */
+  | 'discord.local'
+  /** The desktop app: Last.fm scrobbling (`lastfm.*`). */
+  | 'lastfm'
+  /** The desktop app: finds, checks and installs its own updates (`desktop.update*`). */
+  | 'desktop.update';
 
 export type BrowserFamily = 'chromium' | 'firefox';
 
@@ -166,11 +184,84 @@ export interface DiscordNowPlaying {
   playbackRate: number;
 }
 
+/** "Sign in with your phone" in the desktop app, as the page shows it. */
+export type PhoneSignInState =
+  | { step: 'idle' }
+  /** Showing [link] as a QR code until the phone connects; [host] is this computer's address, for the words under it. */
+  | { step: 'code'; link: string; host: string; expiresInMs: number }
+  /** Signed in; [lastfm] when the phone also handed over its Last.fm sign-in and it was kept. */
+  | { step: 'done'; lastfm?: boolean }
+  | { step: 'failed'; reason: 'no-network' | 'expired' | 'wrong-code' | 'bad-session' | 'too-many-tries' | 'stopped' | 'internal' };
+
+/** Where the desktop app keeps sign-ins (vault.ts in web/desktop). */
+export interface VaultInfo {
+  /** `keystore`: sealed by the system's keyring. Without one: `plain` or `session` as the listener chose, `undecided` until then. */
+  mode: 'keystore' | 'plain' | 'session' | 'undecided';
+  backend: string;
+}
+
+/** Last.fm in the desktop app, as the page shows it. Names only: the session key and secret stay in the app. */
+export interface LastFmState {
+  /** Whether there's a Last.fm application to sign in with: this build's own, or the listener's key and secret. */
+  canSignIn: boolean;
+  /** Whether this build carries NepTune's own Last.fm application. */
+  buildHasKeys: boolean;
+  /** The listener's own application's API key (not its secret), or empty. */
+  ownKey: string;
+  signedIn: boolean;
+  user: string | null;
+  scrobbling: boolean;
+  /** Waiting for the listener to allow NepTune on last.fm, in their browser. */
+  waiting: boolean;
+  /** Scrobbles kept until Last.fm takes them. */
+  queued: number;
+  problem: string | null;
+}
+
+/** A song as Last.fm takes it. [artist] as the player shows it; the app keeps the main artist alone. */
+export interface LastFmTrack {
+  artist: string;
+  track: string;
+  album: string | null;
+  durationS: number | null;
+}
+
+/**
+ * The desktop app's own updates (docs/desktop-updates.md). `installable` is true only once the
+ * release's checksum list has passed the signature check with the key built into the app and
+ * lists a file for this system; otherwise the app offers the release page.
+ */
+export interface DesktopUpdateState {
+  /** The app's own version. */
+  current: string;
+  /** Looks for a new version when the app starts and every few hours. */
+  auto: boolean;
+  step: 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'opened' | 'failed';
+  /** The newest release's version, once known. */
+  latest?: string;
+  /** Its release page. */
+  page?: string;
+  installable?: boolean;
+  /** The file it would download, and its size in bytes. */
+  file?: string;
+  size?: number;
+  /** While downloading. */
+  received?: number;
+  /** Why it can't install by itself, what went wrong, or (step 'opened') what's left to do. */
+  note?: string;
+  /** When it last looked, in ms since the epoch. */
+  checkedAt?: number;
+}
+
 /** Pushed by the extension over the event channel (`Bridge.subscribe`). */
 export type BridgeEvent =
   | { event: 'yt.authState'; data: YtAuthState }
   | { event: 'spotify.authState'; data: SpotifyAuthState }
-  | { event: 'discord.state'; data: DiscordState };
+  | { event: 'discord.state'; data: DiscordState }
+  | { event: 'desktop.phoneSignIn'; data: PhoneSignInState }
+  | { event: 'desktop.vault'; data: VaultInfo }
+  | { event: 'lastfm.state'; data: LastFmState }
+  | { event: 'desktop.update'; data: DesktopUpdateState };
 
 /** A signed-in request is the same exchange with `auth` set; the extension adds the session. */
 export interface YtFetchParams extends HttpRequest {
@@ -251,6 +342,34 @@ export interface BridgeMethods {
     params: { track: DiscordNowPlaying | null; options: DiscordPresenceOptions };
     result: Record<string, never>;
   };
+  /** Desktop app: starts a code for the phone to scan; its progress follows as `desktop.phoneSignIn` events. */
+  'desktop.phoneSignIn': { params: Record<string, never>; result: PhoneSignInState };
+  'desktop.cancelPhoneSignIn': { params: Record<string, never>; result: PhoneSignInState };
+  /** Desktop app: forgets the YouTube Music session on this computer. */
+  'desktop.signOut': { params: Record<string, never>; result: YtAuthState };
+  'desktop.vault': { params: Record<string, never>; result: VaultInfo };
+  /** Desktop app with no keyring: keep sign-ins in a plain file only this user can read, or only until the app quits. */
+  'desktop.chooseVault': { params: { choice: 'plain' | 'session' }; result: VaultInfo };
+  /** Desktop app: a Discord application id for the presence, for a build without one of its own. */
+  'discord.setAppId': { params: { appId: string }; result: DiscordState };
+  /** Desktop app: Last.fm. Sign-in opens last.fm in the browser; its progress follows as `lastfm.state` events. */
+  'lastfm.state': { params: Record<string, never>; result: LastFmState };
+  'lastfm.signIn': { params: Record<string, never>; result: LastFmState };
+  'lastfm.cancelSignIn': { params: Record<string, never>; result: LastFmState };
+  'lastfm.signOut': { params: Record<string, never>; result: LastFmState };
+  'lastfm.setScrobbling': { params: { enabled: boolean }; result: LastFmState };
+  /** The listener's own Last.fm application, for a build without NepTune's; empty strings forget it. */
+  'lastfm.setKeys': { params: { apiKey: string; secret: string }; result: LastFmState };
+  /** A song started playing. */
+  'lastfm.nowPlaying': { params: { track: LastFmTrack }; result: Record<string, never> };
+  /** A song was listened to (half of it, or four minutes); [timestamp] is when it started, in Unix seconds. */
+  'lastfm.scrobble': { params: { track: LastFmTrack; timestamp: number }; result: Record<string, never> };
+  /** Desktop app: where its own update stands; progress follows as `desktop.update` events. */
+  'desktop.update': { params: Record<string, never>; result: DesktopUpdateState };
+  'desktop.checkUpdate': { params: Record<string, never>; result: DesktopUpdateState };
+  /** Downloads the update, checks it against the signed list, and runs or opens its installer. */
+  'desktop.installUpdate': { params: Record<string, never>; result: DesktopUpdateState };
+  'desktop.setAutoUpdate': { params: { enabled: boolean }; result: DesktopUpdateState };
 }
 
 export type BridgeMethod = keyof BridgeMethods;

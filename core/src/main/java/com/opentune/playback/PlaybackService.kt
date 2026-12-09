@@ -704,27 +704,34 @@ class PlaybackService : MediaLibraryService() {
             },
             sameStream = ::sameStream,
             analysisUri = ::analysisUri,
-            analyzer = com.opentune.playback.mix.MixAnalyzer({ AppSettings.playback.value.automixPerformance }) { uri, network ->
-                val id = videoIdOf(uri)
-                if (id == null) listOf(direct)
-                else buildList {
-                    // The song cache first: what's been played or preloaded is there.
-                    for (key in listOfNotNull(cacheKeyOf(uri), uri.toString()).distinct()) {
-                        add(
-                            androidx.media3.datasource.cache.CacheDataSource.Factory()
-                                .setCache(AudioCache.get(context))
-                                .setCacheKeyFactory { key }
-                                .setUpstreamDataSourceFactory(null),
-                        )
+            analyzer = com.opentune.playback.mix.MixAnalyzer(
+                performance = { AppSettings.playback.value.automixPerformance },
+                // How each song read for a blend sounds, kept for the queue's choices (see QueueEngine).
+                heard = { uri, traits ->
+                    videoIdOf(uri)?.takeUnless { Podcasts.isEpisode(it) }?.let { com.opentune.data.reco.SongTraitStore.add(it, traits) }
+                },
+                reader = { uri, network ->
+                    val id = videoIdOf(uri)
+                    if (id == null) listOf(direct)
+                    else buildList {
+                        // The song cache first: what's been played or preloaded is there.
+                        for (key in listOfNotNull(cacheKeyOf(uri), uri.toString()).distinct()) {
+                            add(
+                                androidx.media3.datasource.cache.CacheDataSource.Factory()
+                                    .setCache(AudioCache.get(context))
+                                    .setCacheKeyFactory { key }
+                                    .setUpstreamDataSourceFactory(null),
+                            )
+                        }
+                        // Then the network, into the same cache, YouTube's stream or a FLAC alike: the end
+                        // of the song playing (a FLAC is fetched only half a minute to a minute ahead, so
+                        // its end often isn't in yet when it's read) and the next song's first half minute
+                        // (under Data saver only its first 10 s are fetched ahead). The player then plays
+                        // those bytes from the cache.
+                        if (network && !Podcasts.isEpisode(id)) add(cached)
                     }
-                    // Then the network, into the same cache, YouTube's stream or a FLAC alike: the end
-                    // of the song playing (a FLAC is fetched only half a minute to a minute ahead, so
-                    // its end often isn't in yet when it's read) and the next song's first half minute
-                    // (under Data saver only its first 10 s are fetched ahead). The player then plays
-                    // those bytes from the cache.
-                    if (network && !Podcasts.isEpisode(id)) add(cached)
-                }
-            },
+                },
+            ).also { mixAnalyzer = it },
             mainBass = { b, r ->
                 dsp.bassGain = b
                 dsp.restGain = r
@@ -779,6 +786,7 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         scope.launch { PlaybackRequests.upgrade.collect { scheduleUpgrade(force = true) } }
+        scope.launch { PlaybackRequests.revert.collect { scheduleRevert() } }
         scope.launch { PlaybackRequests.videoMode.collect { (id, on) -> switchVideo(id, on) } }
         // Another video size chosen: the playing video item is built again on it where it
         // stands, with the song's audio on the same rendition (see audioUriFor), the way a
@@ -845,6 +853,7 @@ class PlaybackService : MediaLibraryService() {
             BitPerfectUsb.init(am)
             com.opentune.playback.nativeout.UsbDirect.init(this)
             am.registerAudioDeviceCallback(deviceCallback, null)
+            am.registerAudioPlaybackCallback(otherAudioCallback, null)
         }
         scope.launch {
             AppSettings.playback.map { it.preferUsbDac }.distinctUntilChanged().collect { applyPreferredDevice() }
@@ -1330,6 +1339,8 @@ class PlaybackService : MediaLibraryService() {
         loudnessEnhancer?.release()
         loudnessEnhancer = null
         audioManager?.unregisterAudioDeviceCallback(deviceCallback)
+        audioManager?.unregisterAudioPlaybackCallback(otherAudioCallback)
+        resumeCheck?.cancel()
         runCatching { unregisterReceiver(volumeReceiver) }
         networkCallback?.let { cb -> runCatching { getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb) } }
         networkCallback = null
@@ -1615,6 +1626,38 @@ class PlaybackService : MediaLibraryService() {
         if (resume && playing) local.play()
     }
 
+    /**
+     * Started by a home-screen widget's row (the hub): plays what it sent at once, with no screen
+     * of the app opened. One song plays alone and its radio follows, as autoplay carries on after
+     * any song; [PlaySongs.LIST_LIKED] plays the liked songs in a random order. It's a foreground start, as
+     * the widget's play key is, and playing at once is what puts the service in the foreground.
+     */
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Media3 handles its own (media keys, notification buttons) and passes over the rest.
+        val handled = super.onStartCommand(intent, flags, startId)
+        if (intent?.action != PlaySongs.ACTION) return handled
+        val player = mediaSession?.player ?: return handled
+        val songs = if (intent.getStringExtra(PlaySongs.EXTRA_LIST) == PlaySongs.LIST_LIKED) {
+            LibraryStore.liked.value.shuffled().take(MAX_SENT_SONGS).map { it.toSong() }
+        } else {
+            val ids = intent.getStringArrayExtra(PlaySongs.EXTRA_IDS).orEmpty()
+            val titles = intent.getStringArrayExtra(PlaySongs.EXTRA_TITLES).orEmpty()
+            val artists = intent.getStringArrayExtra(PlaySongs.EXTRA_ARTISTS).orEmpty()
+            val thumbs = intent.getStringArrayExtra(PlaySongs.EXTRA_THUMBS).orEmpty()
+            ids.take(MAX_SENT_SONGS).mapIndexed { i, id ->
+                Song(id, titles.getOrNull(i).orEmpty(), artists.getOrNull(i).orEmpty(), thumbs.getOrNull(i)?.takeIf { it.isNotEmpty() })
+            }
+        }
+        if (songs.isNotEmpty()) {
+            player.setMediaItems(songs.map { it.toMediaItem() }, 0, 0L)
+            player.prepare()
+        }
+        // With nothing sent (no liked songs any more), what's queued plays, so the start still
+        // ends in the foreground.
+        player.play()
+        return handled
+    }
+
     private fun refreshButtons() {
         mediaSession?.setMediaButtonPreferences(mediaButtons())
         remoteSession?.setMediaButtonPreferences(remoteButtons(remotePlayer?.device))
@@ -1630,6 +1673,12 @@ class PlaybackService : MediaLibraryService() {
         if (pageSize <= 0 || pageSize == Int.MAX_VALUE) this else drop(page * pageSize).take(pageSize)
 
     private val playerListener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // Another app took the sound for good (a Reel, a Short): remembered, to play on when it's done.
+            // Any other change (a pause or play by hand, the song's end) forgets it.
+            pausedForOthersAt = if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) SystemClock.elapsedRealtime() else 0L
+        }
+
         override fun onEvents(player: Player, events: Player.Events) {
             if (events.contains(Player.EVENT_TIMELINE_CHANGED)) {
                 for (i in 0 until player.mediaItemCount) sessionIds += player.getMediaItemAt(i).mediaId
@@ -1644,6 +1693,10 @@ class PlaybackService : MediaLibraryService() {
                 )
             ) {
                 refreshButtons()
+            } else if (events.containsAny(Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_TIMELINE_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) {
+                // A seek, a queue change, or the song's length now known: the widgets that show
+                // the time or what's up next follow. They skip it when nothing they show changed.
+                com.opentune.data.AppHooks.onPlayerChanged(this@PlaybackService, mediaSession?.player)
             }
             if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY)) {
                 // The levels learn the new stretch's place from here, on the
@@ -1707,7 +1760,7 @@ class PlaybackService : MediaLibraryService() {
                 return
             }
             finishListen()
-            startListen(mediaItem?.toSong(), mediaSession?.player?.isPlaying == true)
+            startListen(mediaItem?.toSong(), mediaSession?.player?.isPlaying == true, mediaItem?.let(::analysisUri))
             // Only time starts meant to sound now, not a skip made while paused.
             startRequestedAt = if (mediaSession?.player?.playWhenReady == true) SystemClock.elapsedRealtime() else 0L
             // What of it was ready, and where it was started from (see PreloadPlanner.started).
@@ -1824,9 +1877,13 @@ class PlaybackService : MediaLibraryService() {
     private var listenRecord: Long? = null
     private var listenDuration: Long? = null
 
-    private fun startListen(song: Song?, playing: Boolean) {
+    /** Where the song being listened to is read from, for how it sounds once it's been heard. */
+    private var listenUri: Uri? = null
+
+    private fun startListen(song: Song?, playing: Boolean, uri: Uri? = null) {
         // A radio station isn't a song: it stays out of history and scrobbles.
         listenSong = song?.takeUnless { Radio.isRadio(it.videoId) }
+        listenUri = uri
         val generation = historyGeneration
         youtubeListen = listenSong?.let { com.opentune.data.history.YouTubeHistory.session(it.videoId) { historyGeneration == generation } }
         youtubeReport = null
@@ -1866,21 +1923,7 @@ class PlaybackService : MediaLibraryService() {
 
     private fun finishListen(report: Boolean = true) {
         val heard = listenedSoFar()
-        // What AutoPlay chose and how it went, for the taste model: let play, or skipped early.
-        listenSong?.takeIf { it.queueTier == QueueTier.AUTOPLAY && heard > 0 }?.let { song ->
-            val length = listenDuration
-            val through = length != null && heard >= minOf(length * 6 / 10, 120_000L)
-            val skipped = heard < com.opentune.data.reco.TasteModel.SKIP_MS
-            if (through || skipped) {
-                val records = History.records.value
-                scope.launch(Dispatchers.Default) {
-                    com.opentune.data.reco.TasteModel.learn(
-                        song, through,
-                        com.opentune.data.reco.TasteModel.Taste(records, LibraryStore.liked.value.mapTo(HashSet()) { it.videoId }),
-                    )
-                }
-            }
-        }
+        listenSong?.takeIf { heard > 0 }?.let { song -> learnFromListen(song, heard, listenDuration, listenUri, listenStartedAt) }
         listenRecord?.let { History.updateListened(it, heard) }
         listenRecord = null
         val session = youtubeListen
@@ -1890,6 +1933,85 @@ class PlaybackService : MediaLibraryService() {
             scope.launch(historyWork + Dispatchers.IO) { session.heard(syncHeard, duration, final = true) }
         }
         youtubeListen = null
+    }
+
+    /**
+     * What the listener did with [song] (let it play, skipped it, stopped part way) goes to what
+     * chooses the songs to come: the taste model learns from AutoPlay's songs, the session and
+     * the playlists played from take every song in, a song heard and not read yet is read for
+     * how it sounds (from the cache, nothing fetched), and a skip turns AutoPlay's songs still
+     * to come towards what was let play.
+     */
+    private fun learnFromListen(song: Song, heard: Long, length: Long?, uri: Uri?, startedAt: Long) {
+        if (Podcasts.isEpisode(song.videoId) || com.opentune.data.audiobooks.Audiobooks.isChapter(song.videoId)) return
+        val outcome = com.opentune.data.reco.ListeningSession.outcome(heard, length)
+        val records = History.records.value
+        val liked = LibraryStore.liked.value
+        scope.launch(Dispatchers.Default) {
+            val artist = com.opentune.data.reco.ListeningSession.artistKey(song.artist)
+            val familiar = records.any { it.playedAt < startedAt - 1_000 && com.opentune.data.reco.ListeningSession.artistKey(it.artist) == artist }
+            // Learned before this listen joins the session, so the song is judged as it stood when it was
+            // chosen. Every song teaches the model, the queue's own choices most (see TasteModel.learn).
+            if (outcome != com.opentune.data.reco.ListeningSession.Outcome.PARTIAL) {
+                val through = outcome == com.opentune.data.reco.ListeningSession.Outcome.THROUGH
+                val chosen = song.queueTier == QueueTier.AUTOPLAY || song.smartShuffle
+                com.opentune.data.reco.TasteModel.learn(song, through, com.opentune.data.reco.TasteModel.Taste.now(records, liked),
+                    weight = if (chosen) 1.0 else OWN_CHOICE_WEIGHT)
+                if (song.queueTier == QueueTier.AUTOPLAY) com.opentune.data.reco.ListeningHabits.observe(familiar, through)
+            }
+            com.opentune.data.reco.ListeningSession.record(song, heard, length, familiar)
+            com.opentune.data.reco.PlaylistListens.record(song, outcome)
+        }
+        // Read for a while only: played again, its reading is kept longer (see SongTraitStore.KEEP_MS).
+        if (outcome != com.opentune.data.reco.ListeningSession.Outcome.SKIPPED) com.opentune.data.reco.SongTraitStore.touch(song.videoId)
+        if (outcome != com.opentune.data.reco.ListeningSession.Outcome.SKIPPED && uri != null && length != null &&
+            com.opentune.data.reco.SongTraitStore.get(song.videoId) == null
+        ) {
+            mixAnalyzer?.let { analyzer ->
+                scope.launch {
+                    runCatching { analyzer.traits(uri, length) }
+                        .onFailure { if (it is CancellationException) throw it }
+                        .getOrNull()?.let { com.opentune.data.reco.SongTraitStore.add(song.videoId, it) }
+                }
+            }
+        }
+        if (outcome == com.opentune.data.reco.ListeningSession.Outcome.SKIPPED) steerAfterSkip()
+    }
+
+    private var steerJob: Job? = null
+
+    /**
+     * After a skip, AutoPlay's songs still to come put back in order with it taken in (see
+     * [QueueEngine.steer]). The next song stays: it may be loading or mixing in already. Not
+     * under the player's own shuffle or repeat one, and the queue must still be as it was when
+     * the order was worked out.
+     */
+    private fun steerAfterSkip() {
+        val player = mediaSession?.player ?: return
+        if (player.shuffleModeEnabled || player.repeatMode == Player.REPEAT_MODE_ONE) return
+        val from = player.currentMediaItemIndex + 2
+        if (from >= player.mediaItemCount - 1) return
+        val head = (0 until from).map { player.getMediaItemAt(it).toSong() }
+        val tail = (from until player.mediaItemCount).map { player.getMediaItemAt(it).toSong() }
+        if (tail.count { it.queueTier == QueueTier.AUTOPLAY } < 2) return
+        val records = History.records.value
+        val liked = LibraryStore.liked.value
+        steerJob?.cancel()
+        steerJob = scope.launch {
+            // A moment for the skip to join the session (see learnFromListen).
+            delay(STEER_AFTER_MS)
+            val order = withContext(Dispatchers.Default) {
+                QueueEngine.steer(tail, com.opentune.data.reco.TasteModel.Taste.now(records, liked), head.takeLast(QueueEngine.ARTIST_GAP))
+            } ?: return@launch
+            val ids = tail.map { it.videoId }
+            if (player.mediaItemCount != from + ids.size || (from until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId } != ids) return@launch
+            if (player.currentMediaItemIndex + 2 != from) return@launch
+            // Moved into place one at a time, so each song keeps its item (and what's loaded of it).
+            order.forEachIndexed { k, song ->
+                val at = (from + k until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == song.videoId } ?: return@forEachIndexed
+                if (at != from + k) player.moveMediaItem(at, from + k)
+            }
+        }
     }
 
     /** Keeps a podcast episode's place, or that of anything as long as one, so it resumes there. */
@@ -1938,6 +2060,8 @@ class PlaybackService : MediaLibraryService() {
     // ---- Loudness ----------------------------------------------------------------
 
     private var crossfade: Crossfade? = null
+    /** Reads songs' audio: for Automix's blends, and for how songs sound (see SongTraitStore). */
+    private var mixAnalyzer: com.opentune.playback.mix.MixAnalyzer? = null
     private var transportFades: TransportFades? = null
 
     private var loudnessEnhancer: LoudnessEnhancer? = null
@@ -2144,6 +2268,12 @@ class PlaybackService : MediaLibraryService() {
         val item = player.currentMediaItem ?: return
         val uri = item.localConfiguration?.uri ?: return
         val id = videoIdOf(uri) ?: return
+        // Put back on its original stream from the menu, a song stays there:
+        // only asking for the upgrade again from the menu lifts the hold.
+        if (id in revertHold) {
+            if (!asked) return
+            revertHold = revertHold - id
+        }
         // Video mode is a rendition the user picked: upgrading it away would
         // swap the picture out from under them mid-song. Its audio side
         // already went through the factory's own source choice.
@@ -2286,6 +2416,46 @@ class PlaybackService : MediaLibraryService() {
     }
 
     /**
+     * The menu's way back: the playing song leaves the better stream an add-on
+     * (or YouTube's own upgrade) gave it and returns to its original stream,
+     * from where it stands, on the same swap the upgrade rides. The song is
+     * held there afterwards (see [revertHold]), and the outcome is always
+     * told: it was asked for.
+     */
+    private fun scheduleRevert() {
+        val player = mediaSession?.player as? ExoPlayer ?: return
+        val item = player.currentMediaItem ?: return
+        val uri = item.localConfiguration?.uri ?: return
+        val id = videoIdOf(uri) ?: return
+        // Video mode is a rendition the user picked, as with the upgrade.
+        if (isVideoUri(uri) || isVideoOnlyUri(uri)) return
+        val playing = selectedUri(uri)
+        if (externalStreamKeyOf(playing) == null && !isUpgradedUri(playing)) {
+            PlaybackRequests.report("This song is already on its original stream")
+            return
+        }
+        holdRevert(id)
+        upgradeAsked = false
+        upgradeJob?.cancel()
+        upgradeJob = scope.launch {
+            val left = player.duration - player.currentPosition
+            if (player.duration > 0 && left < UPGRADE_MIN_REMAINING_MS) {
+                PlaybackRequests.report("Too close to the end of the song to switch")
+                return@launch
+            }
+            val ok = switchStream(player, id, youtubeFallbackUri(id)) { false }
+            if (player.currentMediaItem?.mediaId == id) {
+                PlaybackRequests.report(
+                    if (ok) "Back on the song's original stream"
+                    else "The original stream didn't load in time, so this one keeps playing",
+                )
+            }
+        }
+        val currentJob = upgradeJob
+        currentJob?.invokeOnCompletion { if (upgradeJob === currentJob) NerdStats.onUpgrade(null) }
+    }
+
+    /**
      * The safety net under the upgrade. Every few seconds while a song plays, with nothing
      * already at work on it: if a better stream is known for it than the one playing, or its
      * FLAC search never ran or came back empty only because servers erred, the upgrade runs
@@ -2302,6 +2472,7 @@ class PlaybackService : MediaLibraryService() {
             val player = mediaSession?.player as? ExoPlayer ?: continue
             val item = player.currentMediaItem ?: continue
             val id = item.mediaId
+            if (id in revertHold) continue
             val now = SystemClock.elapsedRealtime()
             if (id != song) { song = id; tries = 0; lastAt = now - GUARD_GAP_MS }
             if (!player.isPlaying || upgradeJob?.isActive == true || swappingTo != null || swapRamping || crossfade?.blending == true) continue
@@ -2791,6 +2962,21 @@ class PlaybackService : MediaLibraryService() {
 
     /** Whether the running upgrade was asked for from the menu, so "upgrading" stays up through all of it. */
     private var upgradeAsked = false
+
+    /**
+     * Songs the listener put back on their original stream from the menu. The
+     * quality guard and the automatic upgrade leave them there; asking for the
+     * upgrade again from the menu is what lifts a song out. Session-only, and
+     * capped oldest-first so the set can never grow without bound.
+     */
+    @Volatile private var revertHold: Set<String> = emptySet()
+
+    private fun holdRevert(id: String) {
+        val next = LinkedHashSet(revertHold)
+        next += id
+        while (next.size > REVERT_HOLD_MAX) next.remove(next.first())
+        revertHold = next
+    }
 
     /** What [uri] plays, for the log: the external source's label, or YouTube's better stream. */
     private fun streamName(id: String, uri: android.net.Uri): String =
@@ -3334,6 +3520,49 @@ class PlaybackService : MediaLibraryService() {
         player.play()
     }
 
+    // ---- Playing again after other apps ----------------------------------------
+
+    /** When another app's audio paused playback for good (elapsed realtime), or 0 (see [ResumeAfterOthers]). */
+    private var pausedForOthersAt = 0L
+    private var resumeCheck: Job? = null
+
+    /** Told whenever any app's players start, pause or stop; each change starts the quiet period afresh. */
+    private val otherAudioCallback = object : AudioManager.AudioPlaybackCallback() {
+        override fun onPlaybackConfigChanged(configs: MutableList<android.media.AudioPlaybackConfiguration>?) {
+            if (pausedForOthersAt == 0L) return
+            resumeCheck?.cancel()
+            resumeCheck = scope.launch {
+                delay(ResumeAfterOthers.QUIET_MS)
+                resumeAfterOthers()
+            }
+        }
+    }
+
+    private fun resumeAfterOthers() {
+        val player = mediaSession?.player ?: return
+        val am = audioManager ?: return
+        val decision = ResumeAfterOthers.decide(
+            enabled = AppSettings.playback.value.resumeAfterOtherApps,
+            pausedAt = pausedForOthersAt,
+            now = SystemClock.elapsedRealtime(),
+            playing = player.playWhenReady,
+            // Paused, this app plays nothing itself: any music playing is another app's.
+            otherAudioPlaying = am.isMusicActive,
+            inCall = am.mode != AudioManager.MODE_NORMAL,
+        )
+        when (decision) {
+            ResumeAfterOthers.Decision.WAIT -> Unit
+            ResumeAfterOthers.Decision.FORGET -> pausedForOthersAt = 0L
+            ResumeAfterOthers.Decision.RESUME -> {
+                pausedForOthersAt = 0L
+                if (player.mediaItemCount == 0) return
+                Log.i(TAG, "The other app's sound stopped; resuming")
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.play()
+            }
+        }
+    }
+
     /** Bumped when the volume keys move, so the bit-perfect software volume follows. */
     private val volumeTick = MutableStateFlow(0)
 
@@ -3528,13 +3757,16 @@ class PlaybackService : MediaLibraryService() {
             // queue rather than only its last song.
             val engine = AppSettings.playback.value.recommender
             val queue = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).toSong() }
-            val others = if (Subsonic.isSubsonic(seed)) emptyList() else Autoplay.seeds(queue) { s ->
+            // What the listener let play this session leads over what they skipped (see QueueEngine.seeds).
+            val picked = if (Subsonic.isSubsonic(seed)) emptyList() else QueueEngine.seeds(queue, com.opentune.data.reco.ListeningSession.snapshot()) { s ->
                 isYouTubeId(s.videoId) && !Podcasts.isEpisode(s.videoId)
-            }.drop(1)
+            }
+            val seeds = (if (picked.any { it.videoId == seed }) picked else listOf(seedItem.toSong()) + picked)
+                .distinctBy { it.videoId }.take(Autoplay.MAX_SEEDS)
             val queuedAtStart = queue.mapTo(HashSet()) { it.videoId }
             fun usable(song: Song): Boolean = song.videoId !in queuedAtStart &&
                     !LibraryStore.isDisliked(song.videoId) && !LibraryStore.hidden.value.hides(song.videoId, song.artist)
-            fun ask() = (listOf(seedItem.toSong()) + others).mapIndexed { index, song ->
+            fun ask() = seeds.mapIndexed { index, song ->
                 async {
                     var answer = emptyList<Song>()
                     val waits = if (index == 0) RADIO_RETRY_MS else longArrayOf(0)
@@ -3583,10 +3815,15 @@ class PlaybackService : MediaLibraryService() {
                 round++
                 Log.i(TAG, "No radio for $seed yet (round $round), asking again shortly")
             }
-            // The radios blended, then put in the order this listener most likely plays
-            // through (learned on the phone), with no artist twice in a row where it can be helped.
-            val taste = com.opentune.data.reco.TasteModel.Taste(History.records.value, LibraryStore.liked.value.mapTo(HashSet()) { it.videoId })
-            val radio = Autoplay.spreadArtists(com.opentune.data.reco.TasteModel.rank(Autoplay.blend(ready, queue), taste))
+            // The radios blended, then put in the order this listener most likely plays through
+            // (learned on the phone from their history, likes, playlists, this session and how
+            // the songs sound), spaced by artist and album, flowing from one to the next.
+            val records = History.records.value
+            val likedSongs = LibraryStore.liked.value
+            val blended = Autoplay.blend(ready, queue)
+            val radio = withContext(Dispatchers.Default) {
+                QueueEngine.upNext(blended, com.opentune.data.reco.TasteModel.Taste.now(records, likedSongs), queue.takeLast(QueueEngine.ARTIST_GAP))
+            }
             if (!radioWanted(player) || AppSettings.playback.value.recommender != engine ||
                 player.repeatMode != Player.REPEAT_MODE_OFF) return@launch
             // The queue may have been replaced while the request was out; radio
@@ -3764,6 +4001,10 @@ class PlaybackService : MediaLibraryService() {
     /** The song whose stream last lost its connection, and how many times in a row. */
     private var networkTries: Pair<String, Int> = "" to 0
 
+    /** The add-on file last renewed after breaking partway, and how many times; see [recover]. */
+    private var addonRetries: Pair<String, Int> = "" to 0
+    private var addonRetry: Job? = null
+
     private fun recover(error: PlaybackException) {
         val player = mediaSession?.player as? ExoPlayer ?: return
         val item = player.currentMediaItem ?: return
@@ -3878,6 +4119,36 @@ class PlaybackService : MediaLibraryService() {
             player.prepare()
             return
         }
+        // An add-on's file that broke partway (its link expired, the server dropped it): the add-on is
+        // asked for a new link to the same file and the song carries on from where it stopped, before
+        // it's given up for JioSaavn or YouTube's Opus. A couple of times a file; a link the add-on
+        // can't renew, or one that breaks again after that, falls back as before.
+        val addonKey = uri?.let(::externalStreamKeyOf)
+        val addonFile = addonKey?.let { ExternalStreams.get(mediaId, it) }?.takeIf { it.addonId != null }
+        if (addonKey != null && addonFile != null && error.errorCode in IO_ERRORS &&
+            addonRetries.let { (key, n) -> key != addonKey || n < ADDON_RETRIES }) {
+            addonRetries = addonKey to (if (addonRetries.first == addonKey) addonRetries.second + 1 else 1)
+            val raw = item.localConfiguration?.uri
+            val index = player.currentMediaItemIndex
+            val position = player.currentPosition
+            Log.w(TAG, "Add-on stream for $mediaId failed (${error.errorCodeName}) at ${position}ms; asking ${addonFile.provider} again")
+            addonRetry?.cancel()
+            addonRetry = scope.launch {
+                val fresh = withContext(Dispatchers.IO) { runCatching { ExternalStreams.renewPlaying(mediaId, addonKey) }.getOrNull() }
+                // Skipped, swapped or already playing again meanwhile: nothing to do.
+                if (player.currentMediaItem?.mediaId != mediaId || player.currentMediaItem?.localConfiguration?.uri != raw || player.playerError == null) return@launch
+                if (fresh != null) {
+                    Log.i(TAG, "${addonFile.provider} gave $mediaId a new link; carrying on at ${position}ms")
+                    player.seekTo(index, position)
+                    player.prepare()
+                } else {
+                    // No new link to be had: on to the fallback below.
+                    addonRetries = addonKey to ADDON_RETRIES
+                    recover(error)
+                }
+            }
+            return
+        }
         if (uri != null && (isUpgradedUri(uri) || externalStreamKeyOf(uri) != null)) {
             Log.w(TAG, "Upgraded stream for $mediaId failed (${error.errorCodeName}); back to the one before it")
             StreamResolver.dropUpgrade(mediaId)
@@ -3980,6 +4251,8 @@ class PlaybackService : MediaLibraryService() {
         const val FALLBACK_RETRY_MS = 3_000L
         /** Fallbacks a song may have before it stays on the stream that works. */
         const val AGAIN_SOON_TRIES = 3
+        /** New links asked of an add-on for a file that broke partway, before it falls back. */
+        const val ADDON_RETRIES = 2
         /** Paused this long, the player is stopped until Play (see [releaseWhenIdle]). */
         const val IDLE_RELEASE_MS = 10 * 60_000L
         /** Songs ahead looked up at once; the nearest go first. */
@@ -3989,6 +4262,10 @@ class PlaybackService : MediaLibraryService() {
         /** Songs a server queue carries on with when it runs out. */
         const val RADIO_FROM_SERVER = 25
         const val RADIO_REQUEST_MS = 12_000L
+        /** How long after a skip AutoPlay's songs to come are put back in order. */
+        const val STEER_AFTER_MS = 400L
+        /** How much a song the listener chose themselves teaches the taste model, against one the queue chose. */
+        const val OWN_CHOICE_WEIGHT = 0.4
         /** With "end of song", how long the song fades out before it stops. */
         const val END_FADE_MS = 15_000L
         /** Waits before each ask for radio: at once, then twice more if it fails. */
@@ -4009,6 +4286,8 @@ class PlaybackService : MediaLibraryService() {
         val USB_OUTPUTS = setOf(AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET)
         val EXTERNAL_OUTPUTS get() = AudioOutputs.EXTERNAL
         const val ACTION_LIKE = "com.opentune.LIKE"
+        /** The most songs a widget's start command plays. */
+        private const val MAX_SENT_SONGS = 300
         const val ACTION_SHUFFLE = "com.opentune.SHUFFLE"
         val LIKE_COMMAND = SessionCommand(ACTION_LIKE, Bundle.EMPTY)
         val SHUFFLE_COMMAND = SessionCommand(ACTION_SHUFFLE, Bundle.EMPTY)
@@ -4017,6 +4296,8 @@ class PlaybackService : MediaLibraryService() {
         /** Playing this long means the track's stream really works. */
         const val PLAYED_OK_MS = 10_000L
         const val UPGRADE_MIN_REMAINING_MS = 20_000L
+        /** Most songs a listener can have put back on their original stream at once (see revertHold). */
+        const val REVERT_HOLD_MAX = 256
         /** A FLAC search that failed only on server errors: its erring add-ons are asked again after each of these waits. */
         val LOSSLESS_RETRY_MS = longArrayOf(3_000L, 6_000L, 12_000L)
         /** With a FLAC already found, the add-ons that erred are asked again after each of these waits. */

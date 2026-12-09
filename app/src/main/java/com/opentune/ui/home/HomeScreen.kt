@@ -1,5 +1,7 @@
 package com.opentune.ui.home
 
+import com.opentune.ui.theme.AppShapes
+
 import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
@@ -551,8 +553,8 @@ private fun Recents(songs: List<Song>, asGrid: Boolean, actions: SongActions, on
                     flingBehavior = rememberSnapFlingBehavior(rowState, snapPosition = SnapPosition.Start),
                     contentPadding = PaddingValues(horizontal = 10.dp),
                 ) {
-                    itemsIndexed(songs, key = { _, song -> song.videoId }) { i, song ->
-                        ItemCard(song.title, song.artist, song.thumbnailUrl, null, onClick = { actions.playAll(songs, i, false, "Recents") }, explicit = song.isExplicit == true, menu = com.opentune.ui.components.CardMenu.ForSong(song))
+                    itemsIndexed(songs, key = { _, song -> song.videoId }) { _, song ->
+                        ItemCard(song.title, song.artist, song.thumbnailUrl, null, onClick = { actions.playSong(song, "Recents") }, explicit = song.isExplicit == true, menu = com.opentune.ui.components.CardMenu.ForSong(song))
                     }
                 }
             } else {
@@ -569,7 +571,8 @@ private fun Recents(songs: List<Song>, asGrid: Boolean, actions: SongActions, on
                             val song = songs[i]
                             SongListItem(
                                 song = song,
-                                onClick = { actions.playAll(songs, i, false, "Recents") },
+                                // The songs around it were only played around the same time: it plays with its radio.
+                                onClick = { actions.playSong(song, "Recents") },
                                 modifier = Modifier.fillMaxWidth().height(64.dp),
                                 isCurrent = song.videoId == actions.currentVideoId,
                                 isPlaying = actions.isPlaying,
@@ -783,7 +786,7 @@ private fun homeOrder(personal: List<com.opentune.data.reco.HomeLayout.Personal>
 @Composable
 internal fun DaylistHero(mix: com.opentune.data.history.DailyMixes.Mix, onPlay: () -> Unit) {
     val covers = mix.covers
-    val shape = androidx.compose.foundation.shape.RoundedCornerShape(28.dp)
+    val shape = AppShapes.extraLarge
     val blurs = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S && !com.opentune.data.settings.AppSettings.ui.collectAsState().value.reduceBlur
     val white = androidx.compose.ui.graphics.Color.White
     Box(
@@ -841,7 +844,7 @@ internal fun DaylistHero(mix: com.opentune.data.history.DailyMixes.Mix, onPlay: 
                 }
             }
             Spacer(Modifier.width(14.dp))
-            Box(Modifier.size(112.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(18.dp))) {
+            Box(Modifier.size(112.dp).clip(AppShapes.medium)) {
                 if (covers.size >= 4) {
                     Column { for (row in 0..1) Row { for (col in 0..1) Artwork(covers[row * 2 + col], Modifier.size(56.dp), androidx.compose.ui.graphics.RectangleShape) } }
                 } else {
@@ -918,23 +921,32 @@ internal fun MixesShelf(
 
 @Composable
 private fun MixCard(mix: com.opentune.data.history.DailyMixes.Mix, onClick: () -> Unit) {
-    val shape = androidx.compose.foundation.shape.RoundedCornerShape(20.dp)
+    // In the Material look the mix is a rounded card with its covers set inside it.
+    val card = if (com.opentune.ui.theme.expressiveLook()) com.opentune.ui.theme.expressiveCard() else null
+    val shape = if (card != null) AppShapes.medium else AppShapes.large
+    val art = if (card != null) 140.dp else 156.dp
     // Only the art is cut to the rounded shape: cutting the whole card took the corners
-    // off the first letters of the artists' second line under it.
-    Column(Modifier.width(156.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(12.dp)).clickable(onClick = onClick)) {
-        Box(Modifier.size(156.dp).clip(shape)) {
+    // off the first letters of the artists' second line under it. A tonal card is padded,
+    // so its own rounding clears the words.
+    Column(
+        Modifier.width(156.dp).clip(if (card != null) AppShapes.large else AppShapes.small)
+            .then(if (card != null) Modifier.background(card.first) else Modifier)
+            .clickable(onClick = onClick)
+            .then(if (card != null) Modifier.padding(8.dp) else Modifier),
+    ) {
+        Box(Modifier.size(art).clip(shape)) {
             val covers = mix.covers
             if (covers.size >= 4) {
                 Column {
                     for (row in 0..1) Row {
-                        for (col in 0..1) Artwork(covers[row * 2 + col], Modifier.size(78.dp), androidx.compose.ui.graphics.RectangleShape)
+                        for (col in 0..1) Artwork(covers[row * 2 + col], Modifier.size(art / 2), androidx.compose.ui.graphics.RectangleShape)
                     }
                 }
             } else {
-                Artwork(covers.firstOrNull(), Modifier.size(156.dp), androidx.compose.ui.graphics.RectangleShape)
+                Artwork(covers.firstOrNull(), Modifier.size(art), androidx.compose.ui.graphics.RectangleShape)
             }
             // A band of colour at the foot with the mix's name.
-            val accent = MaterialTheme.colorScheme.primary
+            val accent = card?.first ?: MaterialTheme.colorScheme.primary
             Box(
                 Modifier
                     .matchParentSize()
@@ -958,7 +970,7 @@ private fun MixCard(mix: com.opentune.data.history.DailyMixes.Mix, onClick: () -
         Text(
             mix.subtitle,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = card?.second ?: MaterialTheme.colorScheme.onSurfaceVariant,
             maxLines = 2,
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp, bottom = 6.dp),

@@ -1,5 +1,7 @@
 package com.opentune.ui.player
 
+import com.opentune.ui.theme.AppShapes
+
 import com.opentune.ui.components.liquidDroplet
 import com.opentune.ui.components.tipAnchor
 import androidx.compose.foundation.focusable
@@ -33,6 +35,7 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -1087,7 +1090,7 @@ fun SeekBar(
     lyricAt: ((Long) -> String?)? = null,
     /** Where the song's parts (verse, chorus) begin, in ms, marked as small gaps in the track. */
     marks: List<Long> = emptyList(),
-    /** Flowing wave lines on the track itself, moving with the beat. Only ever passed for the plain bar. */
+    /** Flowing waves on the track itself, moving with the beat. Only ever passed for the plain bar. */
     visualizer: Boolean = false,
     quality: (@Composable () -> Unit)? = null,
     /** The elapsed/total row under the track (and the quality slot it hosts); off where the caller draws its own times. */
@@ -1156,7 +1159,7 @@ fun SeekBar(
 
     // The wave's path, made again in place each frame rather than a new one every frame.
     val wavePath = remember { Path() }
-    // The flowing lines over the played part, ported from LastWave's wavy
+    // The flowing waves over the played part, ported from LastWave's wavy
     // progress track (WavySeekBar.kt): three rolling gradient waves. Their
     // clock runs only while they are visible and moving; paused or dragging
     // draws the static pose, and scrubbing flattens them so the thumb reads.
@@ -1164,7 +1167,13 @@ fun SeekBar(
     // How hard the music is hitting right now, smoothed from the same levels
     // the cover glow breathes with: it drives the waves' flow and height, so
     // they move with the beat instead of rolling on their own.
-    val waveLevel = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    // Each layer's own dance, smoothed in the loop below: the back wave
+    // rides the lows, the middle the mids, the front the highs — so a clap
+    // moves the middle layer while the bass is quiet, and a soft hat
+    // shimmers the front one.
+    val waveLow = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val waveMid = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
+    val waveHigh = remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     androidx.compose.runtime.DisposableEffect(visualizer) {
         if (visualizer) com.opentune.playback.AudioLevels.hold()
         onDispose { if (visualizer) com.opentune.playback.AudioLevels.release() }
@@ -1172,22 +1181,67 @@ fun SeekBar(
     val wavesActive = visualizer && playing && dragFraction == null
     LaunchedEffect(wavesActive) {
         if (!wavesActive) return@LaunchedEffect
-        var shown = 0f
+        var paceS = 0f
+        // Each layer's dance, with its spring velocity, stepped HERE —
+        // once per drawn frame, with the frame's own dt. The levels
+        // supply only the target each dance is chasing (their gliding
+        // onset target, read through atSmooth): the ballistics that
+        // shape it live at frame rate, the way dedicated visualizers
+        // run theirs, because a spring stepped at the levels' 23 ms
+        // slice rate reaches the screen as a staircase whatever its
+        // tuning — on dense beats most of a rise lands inside a
+        // single frame and the wave cuts instead of animating. (A
+        // 10 ms one-pole sat here before: a one-pole spends most of a
+        // step in its first frame, so it passed the staircase
+        // through almost untouched.) The spring's S-curve is the
+        // point: velocity starts and ends at rest, so no frame ever
+        // jumps. Seeded from the first reading, so resuming playback
+        // never swells the waves up from nothing.
+        val lowXV = floatArrayOf(0f, 0f)
+        val midXV = floatArrayOf(0f, 0f)
+        val highXV = floatArrayOf(0f, 0f)
+        var seeded = false
         var last = 0L
         while (true) {
-            androidx.compose.runtime.withFrameNanos { now ->
+            // An endless animation, so tests waiting for the screen to settle don't wait forever.
+            androidx.compose.animation.core.withInfiniteAnimationFrameNanos { now ->
                 val lvl = com.opentune.playback.AudioLevels.atSmooth(position())
-                // The dance arrives already smooth — an envelope timed in
-                // the levels themselves, gliding between slices — and a
-                // whisper of time-based smoothing irons out the rest, at the
-                // same speed on any screen.
-                val target = lvl?.dance ?: 0f
+                // The flow's speed follows the song's pace (how busy
+                // its hits are, averaged over seconds in the levels):
+                // a calm song drifts, a fast one rolls, and the speed
+                // itself never lurches.
                 val dtF = if (last != 0L) ((now - last) / 1_000_000_000f).coerceIn(0f, 0.1f) else 0f
-                shown += (target - shown) * (1f - kotlin.math.exp(-dtF / 0.035f))
-                waveLevel.floatValue = shown
+                paceS += ((lvl?.pace ?: 0f) - paceS) * (1f - kotlin.math.exp(-dtF / 0.4f))
+                // One critically damped spring step, closed form like
+                // the levels' own. The stiffness grades with the gap:
+                // ω = 22 only when the goal is decisively above the
+                // dance (a real hit), easing to ω = 10 as it settles —
+                // quick, but spread over enough frames to be seen
+                // moving, never a teleport.
+                fun step(xv: FloatArray, goal: Float) {
+                    val omega = 10f + 12f * ((goal - xv[0]) / 0.12f).coerceIn(0f, 1f)
+                    val a = xv[0] - goal
+                    val b = xv[1] + omega * a
+                    val e = kotlin.math.exp(-omega * dtF)
+                    xv[0] = goal + (a + b * dtF) * e
+                    xv[1] = (b - omega * (a + b * dtF)) * e
+                }
+                if (!seeded) {
+                    lowXV[0] = lvl?.tLow ?: 0f
+                    midXV[0] = lvl?.tMid ?: 0f
+                    highXV[0] = lvl?.tHigh ?: 0f
+                    seeded = true
+                } else if (dtF > 0f) {
+                    step(lowXV, lvl?.tLow ?: 0f)
+                    step(midXV, lvl?.tMid ?: 0f)
+                    step(highXV, lvl?.tHigh ?: 0f)
+                }
+                waveLow.floatValue = lowXV[0].coerceIn(0f, 1f)
+                waveMid.floatValue = midXV[0].coerceIn(0f, 1f)
+                waveHigh.floatValue = highXV[0].coerceIn(0f, 1f)
                 if (last != 0L) {
                     val dt = (now - last) / 1_000_000_000f
-                    waveClock.floatValue = (waveClock.floatValue + dt * (0.35f + shown * 2.2f)) % 93.6f
+                    waveClock.floatValue = (waveClock.floatValue + dt * (0.3f + paceS * 1.3f)) % 93.6f
                 }
                 last = now
             }
@@ -1293,7 +1347,7 @@ fun SeekBar(
                 if (focused) drawRoundRect(focusRing, Offset(-3.dp.toPx(), y - 3.dp.toPx()), Size(size.width + 6.dp.toPx(), h + 6.dp.toPx()), CornerRadius(h / 2 + 3.dp.toPx()), style = Stroke(2.dp.toPx()))
                 // The three rolling waves, drawn FIRST so the bar drawn over them
                 // covers their feet, and spanning the bar's WHOLE width: bright
-                // over the played part, the same lines dimmed over the rest, the
+                // over the played part, the same waves dimmed over the rest, the
                 // thumb covering their junction. Each leaves the bar's left tip,
                 // swells above the track, and lands at the far tip — the line's
                 // baseline is the bar's own outline, so the ends are one piece
@@ -1315,8 +1369,8 @@ fun SeekBar(
                         val c = t.coerceIn(0f, 1f)
                         return c * c * c * (c * (c * 6f - 15f) + 10f)
                     }
-                    fun wave(path: Path, wavelengthDp: Float, amplitudeDp: Float, phase: Float, edge: Float) {
-                        val amp = amplitudeDp.dp.toPx() * (0.45f + waveLevel.floatValue * 0.85f)
+                    fun wave(path: Path, wavelengthDp: Float, amplitudeDp: Float, phase: Float, edge: Float, level: Float) {
+                        val amp = amplitudeDp.dp.toPx() * (0.32f + level * 0.95f)
                         val k = (2 * PI / wavelengthDp.dp.toPx()).toFloat()
                         // The line's baseline IS the bar's own outline: it starts
                         // at the bar's tip centre, hugs the rounded corner up to
@@ -1342,22 +1396,33 @@ fun SeekBar(
                             x += step
                         }
                         path.lineTo(span, mid)
+                        // Close the shape along the bar's own outline, walking
+                        // back underneath the curve, so the layer is a solid
+                        // wave standing on the bar — filled, not a hollow line.
+                        // The two edges meet at the tips (both are mid there),
+                        // so the fill pinches shut at the ends and never spills.
+                        var bx = span - step
+                        while (bx > 0f) {
+                            path.lineTo(bx, baseY(bx))
+                            bx -= step
+                        }
+                        path.lineTo(0f, mid)
+                        path.close()
                     }
                     val t = waveClock.floatValue
-                    wave(flowPathA, 160f, waveAmp1, wavePhase(t, 2.4f) + 2.2f, 1.8f)
-                    wave(flowPathB, 125f, waveAmp2, wavePhase(t, 1.8f) + 1.2f, 1.8f)
-                    wave(flowPathC, 95f, waveAmp3, wavePhase(t, 1.3f), 1f)
-                    val join = StrokeJoin.Round
+                    wave(flowPathA, 160f, waveAmp1, wavePhase(t, 2.4f) + 2.2f, 1.8f, waveLow.floatValue)
+                    wave(flowPathB, 125f, waveAmp2, wavePhase(t, 1.8f) + 1.2f, 1.8f, waveMid.floatValue)
+                    wave(flowPathC, 95f, waveAmp3, wavePhase(t, 1.3f), 1f, waveHigh.floatValue)
                     // A layer's brush over one stretch of the bar, dissolving at
-                    // the bar's tips (fadeIn/fadeOut) so no stroke end ever shows.
+                    // the bar's tips (fadeIn/fadeOut) so no hard edge ever shows.
                     // The dissolve is a fixed width in dp at whichever tip the
                     // stretch touches: as a fraction of the stretch it grew and
                     // shrank with the played part, and the lines showed their entry.
-                    fun layerBrush(colors: List<Color>, from: Float, to: Float, fadeIn: Boolean, fadeOut: Boolean): Brush {
+                    fun layerBrush(colors: List<Color>, from: Float, to: Float, fadeIn: Boolean, fadeOut: Boolean, fadeOutWidth: Float = 40.dp.toPx()): Brush {
                         val width = (to - from).coerceAtLeast(1f)
                         val fade = 40.dp.toPx()
                         val inStop = if (fadeIn) (fade / width).coerceIn(0f, 1f) else 0f
-                        val outStop = if (fadeOut) (1f - fade / width).coerceIn(0f, 1f) else 1f
+                        val outStop = if (fadeOut) (1f - fadeOutWidth / width).coerceIn(0f, 1f) else 1f
                         return Brush.horizontalGradient(
                             0f to colors[0].copy(alpha = if (fadeIn) 0f else colors[0].alpha),
                             inStop to colors[0],
@@ -1366,22 +1431,51 @@ fun SeekBar(
                             startX = from, endX = to,
                         )
                     }
-                    fun drawLayer(path: Path, colors: List<Color>, dimmed: List<Color>, widthDp: Float) {
-                        val w = widthDp.dp.toPx()
-                        if (thumbX > 0f) {
-                            clipRect(left = 0f, right = thumbX, top = 0f, bottom = size.height) {
-                                drawPath(path, layerBrush(colors, 0f, thumbX.coerceAtLeast(1f), fadeIn = true, fadeOut = thumbX >= span), style = Stroke(w, cap = StrokeCap.Round, join = join))
-                            }
+                    // One brush for the layer's whole width: its colours run
+                    // uninterrupted from tip to tip, and only the ALPHA melts —
+                    // bright on the played side, easing down across a window
+                    // centred on the thumb, the thumb at its exact middle:
+                    // half the melt on the played side, half on the unplayed
+                    // side, dimmed from there to the far tip. A single fill,
+                    // so nothing lies over anything else and no seam can show.
+                    fun junctionBrush(colors: List<Color>, dimmed: List<Color>): Brush {
+                        val melt = 56.dp.toPx()
+                        val tip = 40.dp.toPx()
+                        // The tip fades give way when the thumb comes near them:
+                        // the fade-in must finish before the melt starts, and
+                        // the fade-out must not begin before the melt ends.
+                        // Otherwise the melt's two stops collapse onto the tip
+                        // stop and the junction turns back into a hard line —
+                        // the first seconds of a song showed exactly that.
+                        val m0 = maxOf(0f, thumbX - melt / 2)
+                        val m1 = minOf(span, thumbX + melt / 2)
+                        val fadeInEnd = minOf(tip, m0)
+                        val fadeOutStart = maxOf(span - tip, m1)
+                        val stops = mutableListOf<Pair<Float, Color>>()
+                        var last = 0f
+                        fun stop(atPx: Float, color: Color) {
+                            val v = maxOf((atPx / span).coerceIn(0f, 1f), last)
+                            stops += v to color
+                            last = v
                         }
-                        if (thumbX < span) {
-                            clipRect(left = thumbX, right = span, top = 0f, bottom = size.height) {
-                                drawPath(path, layerBrush(dimmed, thumbX, span, fadeIn = thumbX <= 0f, fadeOut = true), style = Stroke(w, cap = StrokeCap.Round, join = join))
-                            }
+                        stop(0f, colors[0].copy(alpha = 0f))
+                        stop(fadeInEnd, colors[0])
+                        stop(m0, androidx.compose.ui.graphics.lerp(colors[0], colors[1], (m0 / span).coerceIn(0f, 1f)))
+                        stop(m1, androidx.compose.ui.graphics.lerp(dimmed[0], dimmed[1], (m1 / span).coerceIn(0f, 1f)))
+                        stop(fadeOutStart, dimmed[1])
+                        stop(span, dimmed[1].copy(alpha = 0f))
+                        return Brush.horizontalGradient(*stops.toTypedArray(), startX = 0f, endX = span)
+                    }
+                    fun drawLayer(path: Path, colors: List<Color>, dimmed: List<Color>) {
+                        when {
+                            thumbX <= 0f -> drawPath(path, layerBrush(dimmed, 0f, span, fadeIn = true, fadeOut = true))
+                            thumbX >= span -> drawPath(path, layerBrush(colors, 0f, span, fadeIn = true, fadeOut = true))
+                            else -> drawPath(path, junctionBrush(colors, dimmed))
                         }
                     }
-                    drawLayer(flowPathA, waveLayer1, waveDim1, 1.0f)
-                    drawLayer(flowPathB, waveLayer2, waveDim2, 1.2f)
-                    drawLayer(flowPathC, waveLayer3, waveDim3, 1.6f)
+                    drawLayer(flowPathA, waveLayer1, waveDim1)
+                    drawLayer(flowPathB, waveLayer2, waveDim2)
+                    drawLayer(flowPathC, waveLayer3, waveDim3)
                 }
                 val b = if (durationMs > 0) (buffered().toFloat() / durationMs).coerceIn(0f, 1f) else 0f
                 // Under the wave, the straight track starts where the played part ends: drawn the
@@ -1587,7 +1681,13 @@ fun MiniPlayer(
     // The cover's own colour, faded into the glass, so each song tints the card.
     val seed = rememberArtworkSeed(song.thumbnailUrl, keepLast = true)
     val colourFromCover = com.opentune.data.settings.AppSettings.ui.collectAsState().value.miniPlayerTint
-    val tint by animateColorAsState(((if (colourFromCover) seed else null) ?: MaterialTheme.colorScheme.surfaceContainerHigh).copy(alpha = 0.38f), tween(600), label = "miniTint")
+    // The Material look's card is one solid tonal surface, like the bar it sits on.
+    val expressive = com.opentune.ui.theme.expressiveLook()
+    val tint by animateColorAsState(
+        if (expressive) MaterialTheme.colorScheme.surfaceContainerHigh
+        else ((if (colourFromCover) seed else null) ?: MaterialTheme.colorScheme.surfaceContainerHigh).copy(alpha = 0.38f),
+        tween(600), label = "miniTint",
+    )
 
     val solid = MaterialTheme.colorScheme.surfaceContainerHigh
     val replicaFace = androidx.compose.ui.graphics.lerp(solid, tint.copy(alpha = 1f), tint.alpha)
@@ -1613,7 +1713,7 @@ fun MiniPlayer(
     }
 
     // One card in every page layout, like the one dock it sits on.
-    val shape = RoundedCornerShape(22.dp)
+    val shape = AppShapes.large
     // Its swipes, pointed out once; not by the still copy inside the player card.
     val miniTip = com.opentune.ui.components.rememberTipTarget(
         com.opentune.data.tips.Tip.MINI_PLAYER,
@@ -1730,7 +1830,7 @@ private fun MiniRow(
     Row(Modifier.fillMaxSize().padding(start = 10.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         AnimatedContent(song, transitionSpec = { fadeIn(tween(300)) togetherWith fadeOut(tween(200)) }, label = "mini", modifier = Modifier.weight(1f)) { s ->
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Artwork(s.thumbnailUrl.artworkAt(ROW_ART_PX), Modifier.size(44.dp).then(landing), RoundedCornerShape(12.dp))
+                Artwork(s.thumbnailUrl.artworkAt(ROW_ART_PX), Modifier.size(44.dp).then(landing), AppShapes.small)
                 Column(Modifier.padding(start = 12.dp)) {
                     Text(s.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                     com.opentune.ui.components.SubtitleLine(s.artist, explicit = s.isExplicit == true, style = MaterialTheme.typography.bodySmall)
@@ -1738,10 +1838,32 @@ private fun MiniRow(
             }
         }
         // Play inside the progress ring.
-        Box(Modifier.size(46.dp).clip(CircleShape).then(if (onTogglePlay != null) Modifier.clickable(onClick = onTogglePlay) else Modifier), contentAlignment = Alignment.Center) {
+        // In the Material look play is a filled circle in the primary container, inside the ring with
+        // a clear gap. A round ring takes a round button: the full player's wide button is where the
+        // shape morphs. A press gives a small springy squash.
+        val expressive = com.opentune.ui.theme.expressiveLook()
+        val playPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        Box(Modifier.size(if (expressive) 48.dp else 46.dp).clip(CircleShape).then(if (onTogglePlay != null) Modifier.clickable(interactionSource = playPress, indication = androidx.compose.material3.ripple(), onClick = onTogglePlay) else Modifier), contentAlignment = Alignment.Center) {
             ProgressRing(progress, accent, track, stroke = 2.5.dp, modifier = Modifier.matchParentSize().padding(3.dp))
             if (isBuffering) CircularProgressIndicator(Modifier.matchParentSize().padding(3.dp), strokeWidth = 2.5.dp, color = accent)
-            Icon(if (isPlaying) ImageVector.vectorResource(AppIcons.Pause) else ImageVector.vectorResource(AppIcons.PlayArrow), if (isPlaying) "Pause" else "Play", Modifier.size(24.dp))
+            if (expressive) {
+                // The ring sits 3 dp in and is 2.5 dp wide, so its inside is 37 dp: a 31 dp button leaves 3 dp clear.
+                val pressed by playPress.collectIsPressedAsState()
+                val squash by androidx.compose.animation.core.animateFloatAsState(
+                    if (pressed) 0.88f else 1f, spring(dampingRatio = 0.5f, stiffness = 600f), label = "miniPress",
+                )
+                Box(
+                    Modifier.size(31.dp)
+                        .graphicsLayer { scaleX = squash; scaleY = squash }
+                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                )
+            }
+            Icon(
+                if (isPlaying) ImageVector.vectorResource(AppIcons.Pause) else ImageVector.vectorResource(AppIcons.PlayArrow),
+                if (isPlaying) "Pause" else "Play",
+                Modifier.size(if (expressive) 20.dp else 24.dp),
+                tint = if (expressive) MaterialTheme.colorScheme.onPrimaryContainer else androidx.compose.material3.LocalContentColor.current,
+            )
         }
         MiniNext(onNext, hasNext) {
             Icon(ImageVector.vectorResource(AppIcons.SkipNext), "Next", Modifier.size(26.dp))
@@ -1868,7 +1990,7 @@ private fun Modifier.pullToOpen(round: Boolean, onOpen: () -> Unit): Modifier {
 private fun Modifier.hiddenWhilePulled(): Modifier = graphicsLayer {
     // When the whole player is pulled up instead, the mini player keeps its cover under the card.
     alpha = if (com.opentune.ui.components.PlayerMorph.pulling > 0f && !com.opentune.ui.components.PlayerMorph.sheetMorph) 0f
-        else com.opentune.ui.components.LiquidStart.miniCoverAlpha()
+    else com.opentune.ui.components.LiquidStart.miniCoverAlpha()
 }
 
 /** A circle that fills clockwise from the top as [progress] goes 0 to 1. */
@@ -2111,7 +2233,7 @@ fun VinylPane(
                     .fillMaxWidth(0.92f)
                     .aspectRatio(16f / 9f)
                     .align(Alignment.Center)
-                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(20.dp))
+                    .clip(AppShapes.large)
             ) { videoSurface() }
         } else Box(
             Modifier
@@ -2185,7 +2307,7 @@ private fun BoxScope.ScrubLyric(dragFraction: Float?, durationMs: Long, lyricAt:
                 transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
                 translationY = (1f - shown) * 8.dp.toPx()
             }
-            .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+            .clip(AppShapes.medium)
             .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.92f))
             .padding(horizontal = 14.dp, vertical = 8.dp),
     ) {

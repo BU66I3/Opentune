@@ -1,5 +1,8 @@
 package com.opentune.ui.library
 
+import com.opentune.ui.browse.grouped
+import com.opentune.ui.theme.AppShapes
+
 import com.opentune.ui.pageBleed
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -163,7 +166,8 @@ fun LocalMusicScreen(contentPadding: PaddingValues, actions: SongActions, onBack
         if (searching) listState.scrollToItem(0)
     }
     val all = songs.orEmpty()
-    val shown = remember(all, dated, query, order) {
+    val years = com.opentune.ui.browse.rememberReleaseYears(order, all)
+    val shown = remember(all, dated, query, order, years.takeIf { order == com.opentune.ui.browse.ListOrder.RELEASE }) {
         val q = query.trim()
         val found = if (q.isEmpty()) all else all.filter { it.title.contains(q, true) || it.artist.contains(q, true) }
         when (order) {
@@ -175,6 +179,7 @@ fun LocalMusicScreen(contentPadding: PaddingValues, actions: SongActions, onBack
             }
             com.opentune.ui.browse.ListOrder.A_TO_Z -> found.sortedBy { it.title.lowercase() }
             com.opentune.ui.browse.ListOrder.Z_TO_A -> found.sortedByDescending { it.title.lowercase() }
+            else -> order.grouped(found, years) { it }
         }
     }
     val selectionRows = remember(shown) { shown.map { it.videoId to it } }
@@ -311,7 +316,7 @@ fun LocalMusicScreen(contentPadding: PaddingValues, actions: SongActions, onBack
                                                     shownCount = minOf(shownCount + LOCAL_PAGE_SIZE, shown.size)
                                                 }
                                                 Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                                                    androidx.compose.material3.CircularProgressIndicator()
+                                                    com.opentune.ui.theme.AppLoading()
                                                 }
                                             }
                                         }
@@ -338,8 +343,8 @@ private fun LocalMusicSkeleton(band: com.opentune.ui.components.RubberBandOversc
             com.opentune.ui.components.Placeholder(Modifier.width(200.dp).height(26.dp))
             com.opentune.ui.components.Placeholder(Modifier.padding(top = 10.dp).width(140.dp).height(16.dp))
             Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), RoundedCornerShape(26.dp))
-                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), RoundedCornerShape(26.dp))
+                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), CircleShape)
+                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), CircleShape)
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -421,7 +426,7 @@ private fun LocalMusicMoreSheet(
         fullFraction = 1f,
         header = {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                Artwork(heroSong?.thumbnailUrl?.takeIf { it.isNotBlank() }, Modifier.size(56.dp), shape = RoundedCornerShape(14.dp), placeholder = ImageVector.vectorResource(AppIcons.Album))
+                Artwork(heroSong?.thumbnailUrl?.takeIf { it.isNotBlank() }, Modifier.size(56.dp), shape = AppShapes.medium, placeholder = ImageVector.vectorResource(AppIcons.Album))
                 Spacer(Modifier.width(14.dp))
                 Column(Modifier.weight(1f)) {
                     Text("On this device", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)

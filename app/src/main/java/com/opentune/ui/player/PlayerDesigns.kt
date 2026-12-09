@@ -1,5 +1,7 @@
 package com.opentune.ui.player
 
+import com.opentune.ui.theme.AppShapes
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -90,6 +92,7 @@ fun CassettePane(
 ) {
     val clock = rememberRunningClock(isPlaying && animate)
     val accent = MaterialTheme.colorScheme.primary
+    val largeShape = AppShapes.large
     ArtworkSwipeArea(onSwipeNext = onSwipeNext, onSwipePrevious = onSwipePrevious, modifier = modifier.fillMaxWidth()) {
         if (musicVideo) {
             // The cassette's own shape is near enough the video's: the tape
@@ -99,14 +102,14 @@ fun CassettePane(
                     .fillMaxWidth(0.96f)
                     .aspectRatio(1.58f)
                     .align(Alignment.Center)
-                    .graphicsLayer { shadowElevation = 24.dp.toPx(); shape = RoundedCornerShape(26.dp); clip = true }
+                    .graphicsLayer { shadowElevation = 24.dp.toPx(); shape = largeShape; clip = true }
             ) { videoSurface() }
         } else BoxWithConstraints(
             Modifier
                 .fillMaxWidth(0.96f)
                 .aspectRatio(1.58f)
                 .align(Alignment.Center)
-                .graphicsLayer { shadowElevation = 24.dp.toPx(); shape = RoundedCornerShape(26.dp); clip = true }
+                .graphicsLayer { shadowElevation = 24.dp.toPx(); shape = largeShape; clip = true }
                 .background(SHELL),
         ) {
             val w = maxWidth
@@ -117,12 +120,12 @@ fun CassettePane(
                     .padding(start = w * 0.075f, end = w * 0.075f, top = w * 0.05f)
                     .fillMaxWidth()
                     .aspectRatio(4.4f)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(AppShapes.small)
                     .background(LABEL)
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Artwork(song.thumbnailUrl.artworkAt(PLAYER_ART_PX), Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true), RoundedCornerShape(6.dp))
+                Artwork(song.thumbnailUrl.artworkAt(PLAYER_ART_PX), Modifier.fillMaxHeight().aspectRatio(1f, matchHeightConstraintsFirst = true), AppShapes.extraSmall)
                 Spacer(Modifier.width(10.dp))
                 Column(Modifier.weight(1f)) {
                     Text(song.title, color = INK, fontWeight = FontWeight.Bold, fontSize = 17.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -233,7 +236,7 @@ fun HaloPane(
                     Modifier
                         .fillMaxWidth(0.8f)
                         .aspectRatio(16f / 9f)
-                        .clip(RoundedCornerShape(20.dp))
+                        .clip(AppShapes.large)
                 ) { videoSurface() }
             } else Artwork(
                 song.thumbnailUrl.artworkAt(PLAYER_ART_PX),
@@ -268,6 +271,7 @@ fun PolaroidPane(
     /** The playback player's video picture, drawn while [musicVideo]. */
     videoSurface: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
 ) {
+    val smallShape = AppShapes.extraSmall
     val clock = rememberRunningClock(isPlaying && animate)
     ArtworkSwipeArea(onSwipeNext = onSwipeNext, onSwipePrevious = onSwipePrevious, modifier = modifier.fillMaxWidth()) {
         Column(
@@ -277,7 +281,7 @@ fun PolaroidPane(
                 .graphicsLayer {
                     rotationZ = -2.5f + 1.6f * sin(clock() * 0.9f)
                     shadowElevation = 26.dp.toPx()
-                    shape = RoundedCornerShape(6.dp)
+                    shape = smallShape
                     clip = true
                 }
                 .background(PAPER)

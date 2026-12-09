@@ -4,10 +4,8 @@ import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -73,6 +71,7 @@ fun songAccents(): Pair<Color, Color> {
     return primary to tertiary
 }
 
+@OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun OpenTuneTheme(
     settings: ThemeSettings,
@@ -82,6 +81,13 @@ fun OpenTuneTheme(
     val dark = settings.isDark()
     val seed = artworkSeed?.takeIf { settings.colorFromArtwork }
     val useWallpaper = seed == null && settings.dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+    // The Material look (Material 3 Expressive) takes its hue from the same place, the wallpaper
+    // or the chosen colour, but lays it out its own way (see [expressiveScheme]): graphite
+    // surfaces with only a trace of the hue, and a clear, saturated accent. The wallpaper's own
+    // scheme tints every surface, which a warm wallpaper turns brown. Rounder shapes and springy
+    // motion come with it.
+    val expressive = expressiveLook()
+    val context = LocalContext.current
 
     val generated = rememberDynamicColorScheme(
         seedColor = seed ?: Color(settings.seedColor),
@@ -89,21 +95,25 @@ fun OpenTuneTheme(
         isAmoled = settings.pureBlack,
         style = settings.paletteStyle.toPaletteStyle(),
     )
-    val wallpaper = if (useWallpaper) wallpaperScheme(LocalContext.current, dark) else null
-    val base = if (wallpaper != null) {
-        wallpaper
-    } else {
-        generated
+    val wallpaper = if (useWallpaper) wallpaperScheme(context, dark) else null
+    val accentSeed = seed ?: wallpaper?.primary ?: Color(settings.seedColor)
+    val base = when {
+        expressive -> remember(generated, accentSeed, dark) { expressiveScheme(generated, accentSeed, dark) }
+        wallpaper != null -> wallpaper
+        else -> generated
     }
     val scheme = if (dark && settings.pureBlack) base.toPureBlack() else base
+    val shapes = shapesFor(expressive)
 
     MaterialTheme(
         colorScheme = scheme.animated(),
+        motionScheme = motionFor(expressive),
         typography = rememberAppTypography(settings),
-        shapes = AppShapes,
+        shapes = shapes,
     ) {
         CompositionLocalProvider(
             LocalArtworkSeed provides artworkSeed,
+            LocalAppShapes provides shapes,
             com.opentune.ui.components.LocalFocusRingColor provides MaterialTheme.colorScheme.primary,
             content = content,
         )
@@ -114,13 +124,17 @@ fun OpenTuneTheme(
  * A dark scheme seeded from artwork, for the full player: it always reads as
  * a dark, immersive surface whatever the app theme is.
  */
+@OptIn(androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun PlayerTheme(seed: Color?, settings: ThemeSettings, neutral: Boolean = false, active: Boolean = true, content: @Composable () -> Unit) {
+    val expressive = expressiveLook()
     val scheme = rememberDynamicColorScheme(
         seedColor = seed ?: Color(settings.seedColor),
         isDark = true,
         isAmoled = settings.pureBlack,
-        style = PaletteStyle.Vibrant,
+        // The Material look keeps the cover's own colour in the buttons over near-neutral
+        // backgrounds (Content), where Vibrant shifts the hue and tints the whole player.
+        style = if (expressive) PaletteStyle.Content else PaletteStyle.Vibrant,
     )
     val amoled = settings.playerBackground == com.opentune.data.settings.PlayerBackground.AMOLED
     // Keep artwork-derived background tones even when the layout uses white controls.
@@ -132,10 +146,11 @@ fun PlayerTheme(seed: Color?, settings: ThemeSettings, neutral: Boolean = false,
     ) else scheme
     MaterialTheme(
         colorScheme = if (!active) MaterialTheme.colorScheme else if (amoled) rememberSteadyScheme(playerScheme.toPureBlack()) else playerScheme.animated(),
+        motionScheme = motionFor(expressive),
         typography = rememberAppTypography(settings),
-        shapes = AppShapes,
+        shapes = shapesFor(expressive),
     ) {
-        content()
+        CompositionLocalProvider(LocalAppShapes provides shapesFor(expressive), content = content)
     }
 }
 
@@ -304,14 +319,6 @@ val LyricsTextStyle = TextStyle(
 
 /** Figures of one width, for numbers that change while they're on screen (times, percentages), so they don't jiggle. */
 val TextStyle.tabular: TextStyle get() = copy(fontFeatureSettings = "tnum")
-
-val AppShapes = Shapes(
-    extraSmall = RoundedCornerShape(6.dp),
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(32.dp),
-)
 
 @Composable
 fun rememberSeedSwatches(colors: List<Int>): List<Color> = remember(colors) { colors.map { Color(it) } }

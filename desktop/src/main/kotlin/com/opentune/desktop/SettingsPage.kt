@@ -44,8 +44,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
-import androidx.compose.material3.Text
+import com.opentune.ui.theme.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -111,7 +112,7 @@ private val Group.icon: androidx.compose.ui.graphics.vector.ImageVector get() = 
  * these holds what's typed.
  */
 private val Group.keywords: String get() = when (this) {
-    Group.LOOK -> "theme system light dark mode pure black colour color from the song artwork accent font outfit serif monospace " +
+    Group.LOOK -> "language locale theme system light dark mode pure black colour color from the song artwork accent font outfit serif monospace " +
         "text weight bold blur effects glass frosted liquid smooth motion animation reduce artist signatures signature service " +
         "now playing player background player opens tray keep playing window title bar renderer opengl direct3d window material mica acrylic"
     Group.PLAYBACK -> "autoplay queue output device speakers headphones crossfade even out loudness normalization volume level " +
@@ -119,10 +120,10 @@ private val Group.keywords: String get() = when (this) {
     Group.SOURCES -> "audio sources youtube jiosaavn lossless add-ons addons flac manifest source quality nep tune bridge"
     Group.SOUND -> "equalizer eq preset bands bass treble preamp balance sound"
     Group.LYRICS -> "lyrics word-by-word synced karaoke sources lrclib lrc kugou netease musixmatch better lyrics simpmusic paxsenix youtube captions"
-    Group.ACCOUNTS -> "accounts integrations youtube music sign in sign out google discord rich presence application id listen button " +
+    Group.ACCOUNTS -> "accounts integrations connect devices handoff phone pair youtube music sign in sign out google discord rich presence application id listen button " +
         "lead with the song last.fm lastfm scrobble scrobbling api key shared secret"
     Group.SERVER -> "your music server subsonic navidrome gonic airsonic address user password connect disconnect"
-    Group.ABOUT -> "about version updates check for updates saved sign-ins keyring vault usage source code github community discord " +
+    Group.ABOUT -> "about version updates check for updates download install release saved sign-ins keyring vault usage source code github community discord " +
         "android phone tv web player build an add-on website donate privacy policy"
 }
 
@@ -155,6 +156,11 @@ internal fun SettingsPage(start: String? = null, startQuery: String = "") {
     val toAccounts by ChromeSettingsJump.accounts.collectAsState()
     androidx.compose.runtime.LaunchedEffect(toAccounts) {
         if (toAccounts) { ChromeSettingsJump.accounts.value = false; query = ""; picked = Group.ACCOUNTS.name }
+    }
+    // Asked for from the update banner: the About pane.
+    val toAbout by ChromeSettingsJump.about.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(toAbout) {
+        if (toAbout) { ChromeSettingsJump.about.value = false; query = ""; picked = Group.ABOUT.name }
     }
     val pick: (Group) -> Unit = { picked = it.name; query = "" }
     val pane = @Composable { modifier: Modifier, gutter: androidx.compose.ui.unit.Dp, padTop: androidx.compose.ui.unit.Dp ->
@@ -564,6 +570,12 @@ private fun AppearanceSection() {
     val ui by AppSettings.ui.collectAsState()
     Sections("Appearance") {
         RowsCard {
+            MenuRow(
+                "Language",
+                choices = com.opentune.i18n.Tr.CHOICES,
+                selected = com.opentune.i18n.Tr.CHOICES.firstOrNull { it.tag == com.opentune.i18n.Tr.language } ?: com.opentune.i18n.Tr.CHOICES.first(),
+                label = { it.label },
+            ) { choice -> com.opentune.i18n.Tr.select(choice.tag) }
             SegmentedRow("Theme", choices = ThemeMode.entries, selected = theme.mode, label = { it.label }) { v -> AppSettings.updateTheme { it.copy(mode = v) } }
             ToggleRow("Pure black", "A black background in the dark theme, rather than a dark grey", theme.pureBlack, { on -> AppSettings.updateTheme { it.copy(pureBlack = on) } })
             ToggleRow("Colour from the song", "A soft wash of the playing cover's colour behind the pages", theme.colorFromArtwork, { on -> AppSettings.updateTheme { it.copy(colorFromArtwork = on) } })
@@ -808,6 +820,97 @@ private fun ConnectedRows() {
         )
         FieldRow("API key", key, { key = it }, inset = ICON_INSET)
         FieldRow("Shared secret", secret, { secret = it }, secret = true, inset = ICON_INSET)
+    }
+    ConnectRows()
+}
+
+@Composable
+private fun ConnectRows() {
+    val enabled by DesktopConnect.enabled.collectAsState()
+    val group by DesktopConnect.group.collectAsState()
+    val view by DesktopConnect.view.collectAsState()
+    val lastNotice by DesktopConnect.lastNotice.collectAsState()
+    var linkInput by remember { mutableStateOf("") }
+    var linkError by remember { mutableStateOf<String?>(null) }
+    var copied by remember { mutableStateOf(false) }
+
+    val statusText = when {
+        group == null -> "Not paired"
+        !enabled -> "Off"
+        view == null -> "Connecting…"
+        view!!.relays == 0 -> "Connecting to relays…"
+        view!!.devices.isEmpty() -> "Ready · ${view!!.relays} relays"
+        else -> "${view!!.devices.size} device(s) online"
+    }
+
+    IntegrationRow(
+        "Connect",
+        statusText,
+        tile = { IconTile(Glyph.Link, Color(0xFF3478F6)) },
+        detail = "Pair with your phone or web player over encrypted Nostr relays to receive transfers, Play Next, Add to Queue, and remote controls, or send playback to another device.",
+        modifier = Modifier.hairline(ICON_INSET),
+    ) {
+        if (group != null) {
+            Switch(enabled, DesktopConnect::setEnabled)
+        }
+    }
+
+    if (group == null) {
+        FieldRow("Pair link or secret", linkInput, { linkInput = it; linkError = null }, secret = true, inset = ICON_INSET)
+        Row(
+            Modifier.fillMaxWidth().padding(start = ICON_INSET, end = TEXT_INSET, bottom = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            androidx.compose.material3.OutlinedButton(
+                onClick = {
+                    if (DesktopConnect.joinLink(linkInput)) {
+                        linkInput = ""
+                        linkError = null
+                    } else {
+                        linkError = "Invalid Connect link or secret."
+                    }
+                },
+                enabled = linkInput.isNotBlank(),
+            ) { Text("Pair") }
+            androidx.compose.material3.TextButton(onClick = { DesktopConnect.createGroup(); linkError = null }) { Text("Create new group") }
+        }
+        linkError?.let { NoteRow(it, colour = MaterialTheme.colorScheme.error, inset = ICON_INSET) }
+    } else {
+        val g = group!!
+        val name by DesktopConnect.name.collectAsState()
+        var draft by remember(name) { mutableStateOf(name) }
+        // Saved once typing stops, so the other devices aren't sent every letter.
+        LaunchedEffect(draft) {
+            kotlinx.coroutines.delay(800)
+            if (draft.isNotBlank() && draft.trim() != name) DesktopConnect.setDeviceName(draft)
+        }
+        FieldRow("This computer's name", draft, { draft = it.take(40) }, detail = "What your other devices call it.", inset = ICON_INSET)
+        Row(
+            Modifier.fillMaxWidth().padding(start = ICON_INSET, end = TEXT_INSET, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            androidx.compose.material3.OutlinedButton(onClick = {
+                runCatching {
+                    val sel = java.awt.datatransfer.StringSelection(g.appLink)
+                    java.awt.Toolkit.getDefaultToolkit().systemClipboard.setContents(sel, null)
+                    copied = true
+                }
+            }) { Text(if (copied) "Link copied" else "Copy pairing link") }
+            androidx.compose.material3.TextButton(onClick = { DesktopConnect.leave(); copied = false }) { Text("Unpair") }
+        }
+        view?.devices?.forEach { device ->
+            SettingRow(
+                device.name,
+                detail = device.state?.track?.let { "${it.title} · ${it.artist}" } ?: device.form,
+                modifier = Modifier.hairline(ICON_INSET).padding(start = ICON_INSET - TEXT_INSET),
+            ) {
+                if (Player.current != null) {
+                    androidx.compose.material3.TextButton(onClick = { DesktopConnect.transferTo(device.id) }) { Text("Send playback") }
+                }
+            }
+        }
+        lastNotice?.let { NoteRow(it, inset = ICON_INSET) }
     }
 }
 

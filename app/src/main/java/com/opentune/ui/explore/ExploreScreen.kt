@@ -1,5 +1,7 @@
 package com.opentune.ui.explore
 
+import com.opentune.ui.theme.AppShapes
+
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
@@ -140,11 +142,11 @@ internal fun ExploreBoard(
         if (canvas == null) {
             item(span = StaggeredGridItemSpan.FullLine, key = "pillsLoading") {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(horizontal = 4.dp)) {
-                    repeat(4) { Placeholder(Modifier.width(110.dp).height(44.dp), RoundedCornerShape(22.dp)) }
+                    repeat(4) { Placeholder(Modifier.width(110.dp).height(44.dp), CircleShape) }
                 }
             }
             items(10, key = { "ph$it" }) { i ->
-                Placeholder(Modifier.fillMaxWidth().height(tileHeights[i % tileHeights.size]), RoundedCornerShape(22.dp))
+                Placeholder(Modifier.fillMaxWidth().height(tileHeights[i % tileHeights.size]), AppShapes.large)
             }
             return@LazyVerticalStaggeredGrid
         }
@@ -241,10 +243,14 @@ private fun ArtistPill(artist: ExploreFeed.Artist, onClick: () -> Unit) {
 
 @Composable
 private fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.surfaceContainer, label = "pillBg")
-    val fg by animateColorAsState(if (selected) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.onSurface, label = "pillFg")
+    // The Material look: the picked filter a filled tonal pill (secondary container).
+    val expressive = com.opentune.ui.theme.expressiveLook()
+    val on = if (expressive) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.onSurface
+    val onInk = if (expressive) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.surface
+    val bg by animateColorAsState(if (selected) on else MaterialTheme.colorScheme.surfaceContainer, label = "pillBg")
+    val fg by animateColorAsState(if (selected) onInk else MaterialTheme.colorScheme.onSurface, label = "pillFg")
     Box(
-        Modifier.height(36.dp).clip(RoundedCornerShape(18.dp)).background(bg).clickable(onClick = onClick).padding(horizontal = 16.dp),
+        Modifier.height(36.dp).clip(CircleShape).background(bg).clickable(onClick = onClick).padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = fg)
@@ -258,12 +264,12 @@ private fun FilterPill(label: String, selected: Boolean, onClick: () -> Unit) {
 @Composable
 private fun BoardCard(tile: ExploreFeed.Tile.Item, onClick: () -> Unit) {
     val item = tile.item
-    Column(Modifier.fillMaxWidth().pressable(onClick, shape = RoundedCornerShape(22.dp))) {
+    Column(Modifier.fillMaxWidth().pressable(onClick, shape = AppShapes.large)) {
         Box {
             Artwork(
                 item.thumbnailUrl.artworkAt(CARD_ART_PX),
                 Modifier.fillMaxWidth().aspectRatio(aspectFor(tile.key)),
-                RoundedCornerShape(22.dp),
+                AppShapes.large,
             )
             Text(
                 tile.kind.label.removeSuffix("s"),
@@ -273,7 +279,7 @@ private fun BoardCard(tile: ExploreFeed.Tile.Item, onClick: () -> Unit) {
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(10.dp)
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(AppShapes.small)
                     .background(Color.Black.copy(alpha = 0.45f))
                     .padding(horizontal = 8.dp, vertical = 3.dp),
             )
@@ -337,8 +343,8 @@ private fun MoodTile(mood: MoodGenre, height: androidx.compose.ui.unit.Dp = 104.
         Modifier
             .fillMaxWidth()
             .height(height)
-            .pressable(onClick, shape = RoundedCornerShape(22.dp))
-            .clip(RoundedCornerShape(22.dp))
+            .pressable(onClick, shape = AppShapes.large)
+            .clip(AppShapes.large)
             .background(colour),
     ) {
         AnimatedVisibility(cover != null, enter = fadeIn(tween(500)), modifier = Modifier.matchParentSize()) {

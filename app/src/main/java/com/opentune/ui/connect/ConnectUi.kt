@@ -1,5 +1,7 @@
 package com.opentune.ui.connect
 
+import com.opentune.ui.theme.AppShapes
+
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -82,10 +84,10 @@ fun AccountSyncAsk() {
     )
 }
 
-/** A device's icon by its form: "web", "watch" or "phone" (and the phone's for any other). */
+/** A device's icon by its form: "web", "desktop", "watch", "tv" or "phone" (and the phone's for any other). */
 @Composable
 internal fun formIcon(form: String): ImageVector =
-    ImageVector.vectorResource(when (form) { "web" -> AppIcons.Laptop; "watch" -> AppIcons.Watch; else -> AppIcons.Smartphone })
+    ImageVector.vectorResource(when (form) { "web", "desktop" -> AppIcons.Laptop; "watch" -> AppIcons.Watch; "tv" -> AppIcons.Tv; else -> AppIcons.Smartphone })
 
 /** The line a device's song shows under its name: "Song · Artist", or what it's doing instead. */
 internal fun doing(d: Device): String? {
@@ -107,6 +109,7 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
     val waiting by Connect.waiting.collectAsState()
     val accountSync by Connect.accountSync.collectAsState()
     val sendPicks by Connect.sendPicks.collectAsState()
+    val syncPlays by Connect.syncPlays.collectAsState()
     val keepInBackground by Connect.keepInBackground.collectAsState()
     var editingName by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -162,7 +165,7 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
                 Text("Add a device", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "In the web player, open Settings › Your devices and scan its code here, or send it this link. On a watch, choose Pair with phone and scan the code it shows.",
+                    "In the web player, open Settings › Your devices and scan its code here, or send it this link. On a watch, choose Pair with phone. On a TV, open Settings › Pair with your phone. Then scan the code it shows.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -177,7 +180,7 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
                 group?.let { g ->
                     Spacer(Modifier.height(12.dp))
                     Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)).padding(16.dp),
+                        Modifier.fillMaxWidth().clip(AppShapes.large).background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.05f)).padding(16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
@@ -186,7 +189,7 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
                             SheetButton("Copy link", onClick = { copy(context, g.webLink) }, icon = ImageVector.vectorResource(AppIcons.ContentCopy))
                         }
                         Spacer(Modifier.width(12.dp))
-                        Box(Modifier.size(120.dp).clip(RoundedCornerShape(20.dp)).background(Color.White).padding(10.dp)) {
+                        Box(Modifier.size(120.dp).clip(AppShapes.large).background(Color.White).padding(10.dp)) {
                             QrCode(g.appLink, Modifier.fillMaxSize())
                         }
                     }
@@ -209,6 +212,15 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
                 { Connect.setSendPicks(it) },
                 summary = "While this phone controls another device, the songs, albums and playlists you start here play there.",
                 icon = ImageVector.vectorResource(AppIcons.Cast),
+            )
+        }
+        item {
+            ToggleRow(
+                "Share plays between my devices",
+                syncPlays,
+                { Connect.setSyncPlays(it) },
+                summary = "Replay and Wrapped count what you play on your computer too. Plays are encrypted with your devices' key before they reach the relays.",
+                icon = ImageVector.vectorResource(AppIcons.History),
             )
         }
         item {

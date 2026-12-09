@@ -253,6 +253,12 @@ fun AppRoot(vm: PlayerViewModel) {
             onNotNow = { shown -> com.opentune.data.UpdateCheck.skip(appContext, shown.version); update = null },
         )
     }
+    // An AerTune add link (opentune://add-source?url=...): the install sheet floats over
+    // whatever page is showing — in the app, wherever the listener is.
+    var addSourceLink by remember { mutableStateOf<String?>(null) }
+    addSourceLink?.let { link ->
+        com.opentune.ui.settings.AddSourceSheet(link, onClose = { addSourceLink = null })
+    }
 
     // The opening animation, once per launch: the app comes forward out of
     // the mark as the screen dives into it.
@@ -306,6 +312,7 @@ fun AppRoot(vm: PlayerViewModel) {
             playNext = vm::playNext,
             addToQueue = vm::addToQueue,
             smartShuffle = { songs, source -> vm.smartShuffle(songs, source) },
+            playSong = { song, source -> vm.play(song, source) },
         )
     }
     val openItem: (ShelfItem) -> Unit = remember(nav, vm) { { item ->
@@ -426,6 +433,7 @@ fun AppRoot(vm: PlayerViewModel) {
         smart = { id -> pages.open("smart/${Uri.encode(id)}") },
         newSmart = { pages.open("smart-edit") },
         podcasts = { pages.open("podcasts/library") },
+        profile = { pages.open("profile") },
     ) }
     val telegramNav = remember(nav) {
         com.opentune.ui.telegram.TelegramNav(
@@ -487,6 +495,8 @@ fun AppRoot(vm: PlayerViewModel) {
             }
             is LinkTarget.SpotifyImport -> nav.navigate("import?link=${Uri.encode(link.text)}")
             is LinkTarget.Together -> { playerOpen = false; nav.navigate("together?code=${link.code}") }
+            is LinkTarget.Together -> { playerOpen = false; nav.navigate("together?code=${link.code}") }
+            is LinkTarget.AddSource -> addSourceLink = link.url
             is LinkTarget.Connect -> { playerOpen = false; nav.navigate("connect?join=${Uri.encode(link.secret)}") }
             is LinkTarget.TvRemote -> { playerOpen = false; com.opentune.ui.remote.RemoteCodes.pending.value = link.code; nav.navigate("tv-remote") { launchSingleTop = true } }
             is LinkTarget.Recognize -> { playerOpen = false; nav.navigate("recognize?listen=true") { launchSingleTop = true } }
@@ -949,6 +959,7 @@ fun AppRoot(vm: PlayerViewModel) {
                         page("equalizer") { EqualizerScreen(content, onBack = { nav.popBackStack() }) }
                         page("local") { LocalMusicScreen(content, actions, onBack = { nav.popBackStack() }) }
                         page("history") { com.opentune.ui.library.ListeningHistoryScreen(content, actions, onBack = { nav.popBackStack() }) }
+                        page("profile") { com.opentune.ui.library.ListeningProfileScreen(content, onBack = { nav.popBackStack() }) }
                         page("replay") { ReplayScreen(content, actions, onBack = { nav.popBackStack() }, onOpenWrapped = { pages.open("wrapped") }) }
                         page("wrapped") { WrappedScreen(actions, onBack = { nav.popBackStack() }, player = vm.player) }
                         page("recognize?listen={listen}", listOf(navArgument("listen") { type = NavType.BoolType; defaultValue = false })) { e ->

@@ -26,6 +26,8 @@ sealed interface LinkTarget {
     data class SpotifyImport(val text: String) : LinkTarget
     /** An invite to a Listen together room. */
     data class Together(val code: String) : LinkTarget
+    /** An AerTune add link from its website (opentune://add-source?url=...): the install sheet's offer. */
+    data class AddSource(val url: String) : LinkTarget
     /** A link adding this phone to the person's devices (see Connect). */
     data class Connect(val secret: String) : LinkTarget
     /** A TV's code for pairing this phone as its remote (opentune://remote/…). */
@@ -45,7 +47,7 @@ sealed interface LinkTarget {
  * playlists, albums and channels. Anything else is null.
  */
 object Links {
-    private val HOSTS = setOf("music.youtube.com", "www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be")
+    private val HOSTS = setOf("music.youtube.com", "m.music.youtube.com", "www.youtube.com", "youtube.com", "m.youtube.com", "youtu.be")
     private val ID = Regex("[A-Za-z0-9_-]+")
 
     /** Opens the app with the player up. */
@@ -138,6 +140,12 @@ object Links {
 
     /** What [text] links to, if the app can open it: the same links it takes when shared in. */
     fun targetOf(text: String?): LinkTarget? {
+        // The app's own add-source link: the address it carries rides inside, still encoded,
+        // so it is read with Uri rather than by the text scanners below.
+        if (text != null && text.startsWith("opentune://add-source")) {
+            val carried = runCatching { android.net.Uri.parse(text).getQueryParameter("url") }.getOrNull()
+            if (!carried.isNullOrBlank()) return LinkTarget.AddSource(carried)
+        }
         if (text != null && com.opentune.data.remote.ScannedCode.of(text) == com.opentune.data.remote.ScannedCode.REMOTE) return LinkTarget.TvRemote(text.trim())
         com.opentune.data.connect.ConnectGroup.parse(text)?.let { return LinkTarget.Connect(it.encoded) }
         com.opentune.data.together.RoomCode.find(text)?.let { return LinkTarget.Together(it.raw) }

@@ -1,5 +1,9 @@
 package com.opentune.ui.library
 
+import com.opentune.ui.browse.grouped
+import com.opentune.ui.theme.AppShapes
+import androidx.compose.foundation.shape.CircleShape
+
 import com.opentune.ui.pageBleed
 import com.opentune.ui.pageBox
 import androidx.compose.ui.draw.drawBehind
@@ -144,6 +148,8 @@ class LibraryNav(
     val newSmart: () -> Unit = {},
     /** The podcast library: shows subscribed to, new episodes, in progress and played. */
     val podcasts: () -> Unit = {},
+    /** The listener's profile: their habits and where the recommendation engine stands. */
+    val profile: () -> Unit = {},
 )
 
 private data class LibraryPlaylistRow(
@@ -452,9 +458,9 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
             Modifier.windowInsetsPadding(WindowInsets.statusBars).fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // The faces' pills, in a glass capsule matching the actions'; as they scroll inside it, they dissolve at its ends.
+            // The faces' pills, in a glass capsule matching the actions'.
             Row(
-                Modifier.weight(1f).height(48.dp).glass(androidx.compose.foundation.shape.CircleShape).fadingEdges(switchState),
+                Modifier.weight(1f).height(48.dp).glass(androidx.compose.foundation.shape.CircleShape),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 // The switch's highlight: a tap's target while that tap's ride runs, the
@@ -504,6 +510,7 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
             val others = listOfNotNull(
                 LibraryShortcut(ImageVector.vectorResource(AppIcons.LibraryMusic), "On this phone", localCount?.takeIf { it > 0 }?.let(::songCount) ?: "Local files", nav.local),
                 LibraryShortcut(ImageVector.vectorResource(AppIcons.History), "Replay", "Your top songs", nav.replay),
+                LibraryShortcut(ImageVector.vectorResource(AppIcons.Person), "Your listening", "Habits and picks", nav.profile),
                 LibraryShortcut(
                     ImageVector.vectorResource(AppIcons.Dns), "Music server",
                     server?.let { it.url.substringAfter("://").trimEnd('/') } ?: "Your own server",
@@ -549,9 +556,10 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
                 ) {
-                    itemsIndexed(recentSongs, key = { _, song -> song.videoId }) { index, song ->
+                    itemsIndexed(recentSongs, key = { _, song -> song.videoId }) { _, song ->
                         RecentTile(song, Modifier.width(TILE_WIDTH).animateItem(), current = song.videoId == actions.currentVideoId, playing = actions.isPlaying) {
-                            actions.playAll(recentSongs, index, false, "Recently played")
+                            // Its radio after it, not the songs that happened to be played around it.
+                            actions.playSong(song, "Recently played")
                         }
                     }
                 }
@@ -596,7 +604,7 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
             ) {
-                items(top, key = { it.key }) { row -> PlaylistTile(row, Modifier.width(TILE_WIDTH).animateItem()) }
+                itemsIndexed(top, key = { _, it -> it.key }) { _, row -> PlaylistTile(row, Modifier.width(TILE_WIDTH).animateItem()) }
             }
         }
         item(key = "smart-playlists") { SmartPlaylistsRow(nav.smart, nav.newSmart, TILE_WIDTH) }
@@ -633,7 +641,7 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
             }
             if (problem != null) item(key = "tab-yt-problem") {
                 Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).clip(RoundedCornerShape(16.dp))
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp).clip(AppShapes.medium)
                         .background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(start = 16.dp, top = 6.dp, bottom = 6.dp, end = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -655,7 +663,7 @@ fun LibraryScreen(contentPadding: PaddingValues, actions: SongActions, nav: Libr
                     LikedTile(liked.size, nav.liked, Modifier.weight(1f))
                 }
             }
-            items(shownPlaylists.chunked(2), key = { it.first().key }) { pair ->
+            itemsIndexed(shownPlaylists.chunked(2), key = { _, it -> it.first().key }) { _, pair ->
                 Row(Modifier.animateItem().padding(horizontal = 10.dp, vertical = 5.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     pair.forEach { row -> PlaylistTile(row, Modifier.weight(1f)) }
                     if (pair.size == 1) Box(Modifier.weight(1f))
@@ -886,7 +894,7 @@ private fun TabWash(face: Int, rows: List<LibraryPlaylistRow>, listState: androi
 private fun SortPill(order: PlaylistOrder, sorting: Boolean, onSorting: (Boolean) -> Unit, onOrder: (PlaylistOrder) -> Unit) {
     Box {
         IconButton(onClick = { onSorting(true) }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort playlists") }
-        androidx.compose.material3.DropdownMenu(sorting, { onSorting(false) }, shape = RoundedCornerShape(20.dp)) {
+        androidx.compose.material3.DropdownMenu(sorting, { onSorting(false) }, shape = AppShapes.large) {
             PlaylistOrder.entries.forEach { o ->
                 androidx.compose.material3.DropdownMenuItem(
                     text = { Text(o.label, fontWeight = if (o == order) FontWeight.SemiBold else null) },
@@ -903,7 +911,7 @@ private fun SortPill(order: PlaylistOrder, sorting: Boolean, onSorting: (Boolean
 private fun SmartSortPill(order: SmartOrder, sorting: Boolean, onSorting: (Boolean) -> Unit, onOrder: (SmartOrder) -> Unit) {
     Box {
         IconButton(onClick = { onSorting(true) }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort smart playlists") }
-        androidx.compose.material3.DropdownMenu(sorting, { onSorting(false) }, shape = RoundedCornerShape(20.dp)) {
+        androidx.compose.material3.DropdownMenu(sorting, { onSorting(false) }, shape = AppShapes.large) {
             SmartOrder.entries.forEach { o ->
                 androidx.compose.material3.DropdownMenuItem(
                     text = { Text(o.label, fontWeight = if (o == order) FontWeight.SemiBold else null) },
@@ -914,47 +922,6 @@ private fun SmartSortPill(order: SmartOrder, sorting: Boolean, onSorting: (Boole
         }
     }
 }
-
-/** A lazy row's edges, dissolved while there's more to reach that way: what slides to an end fades out instead of clipping against it, and an end already reached shows no fade. */
-private fun Modifier.fadingEdges(state: androidx.compose.foundation.lazy.LazyListState): Modifier = this
-    .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
-    .drawWithContent {
-        drawContent()
-        val fade = 28.dp.toPx()
-        // Each edge's fade grows and melts with how much is hidden past it, so it
-        // eases in and out as you scroll instead of snapping on and off.
-        val info = state.layoutInfo
-        // A fade only ever covers what is actually cut off at that edge: a pill
-        // sitting whole inside the capsule is never dissolved. The left cut is the
-        // list's own scroll offset — the one measure that stays true while the row
-        // is mid-animation (item offsets lag a frame behind an animated scroll).
-        val left = (state.firstVisibleItemScrollOffset / fade).coerceIn(0f, 1f)
-        val last = info.visibleItemsInfo.lastOrNull()
-        val right = if (last == null) 0f else ((last.offset + last.size - info.viewportSize.width) / fade).coerceIn(0f, 1f)
-        // The row itself is clipped to the container's inner round (in
-        // LibrarySwitch), so a pill leaves through a round window like the
-        // container's outside; this only softens that round exit.
-        if (left > 0f) {
-            drawRect(
-                brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
-                    listOf(Color.Black.copy(alpha = left), Color.Transparent),
-                    startX = 0f,
-                    endX = fade,
-                ),
-                blendMode = androidx.compose.ui.graphics.BlendMode.DstOut,
-            )
-        }
-        if (right > 0f) {
-            drawRect(
-                brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
-                    listOf(Color.Transparent, Color.Black.copy(alpha = right)),
-                    startX = size.width - fade,
-                    endX = size.width,
-                ),
-                blendMode = androidx.compose.ui.graphics.BlendMode.DstOut,
-            )
-        }
-    }
 
 /**
  * The colours each washed face last wore, kept for as long as the app runs: a face (or one
@@ -1005,9 +972,20 @@ private fun LibrarySwitch(tab: Int, rowState: androidx.compose.foundation.lazy.L
 @Composable
 private fun SwitchPill(label: String, selected: Boolean, glyph: @Composable (Color) -> Unit, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val content = if (selected) scheme.surface else scheme.onSurfaceVariant
+    // The Material look: the picked one a filled tonal pill (secondary container), as Expressive's chips are.
+    val expressive = com.opentune.ui.theme.expressiveLook()
+    val content = when {
+        selected && expressive -> scheme.onSecondaryContainer
+        selected -> scheme.surface
+        else -> scheme.onSurfaceVariant
+    }
+    val fill = when {
+        selected && expressive -> scheme.secondaryContainer
+        selected -> scheme.onSurface
+        else -> Color.Transparent
+    }
     Row(
-        modifier.clip(RoundedCornerShape(50)).background(if (selected) scheme.onSurface else Color.Transparent)
+        modifier.clip(RoundedCornerShape(50)).background(fill)
             .selectable(selected = selected, role = androidx.compose.ui.semantics.Role.Tab, onClick = onClick).fillMaxHeight().padding(horizontal = 22.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1073,8 +1051,26 @@ private fun ActionTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     background: Brush? = null,
+    /** In the Material look, which coloured container fills the tile (see tonalContainer). */
+    tone: Int = 0,
     art: @Composable () -> Unit,
 ) {
+    if (com.opentune.ui.theme.expressiveLook()) {
+        // Material 3 Expressive: the whole tile one rounded tonal card, the picture a deeper
+        // square of the same colour inside it.
+        val (container, ink) = com.opentune.ui.theme.tonalContainer(tone)
+        Column(
+            modifier.clip(MaterialTheme.shapes.large).background(container)
+                .then(Modifier.menuClickable(onClick = onClick, onLongClick = null)).padding(8.dp),
+        ) {
+            Box(
+                Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.medium).background(ink.copy(alpha = 0.12f)),
+                Alignment.Center,
+            ) { androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides ink) { art() } }
+            TileText(title, subtitle, ink)
+        }
+        return
+    }
     Column(modifier.clip(MaterialTheme.shapes.large).then(Modifier.menuClickable(onClick = onClick, onLongClick = null)).padding(6.dp)) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(1f).clip(MaterialTheme.shapes.large)
@@ -1087,7 +1083,7 @@ private fun ActionTile(
 
 @Composable
 private fun NewPlaylistTile(signedIn: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    ActionTile("New playlist", if (signedIn) "Saved to YouTube Music" else "On this phone", onClick, modifier) {
+    ActionTile("New playlist", if (signedIn) "Saved to YouTube Music" else "On this phone", onClick, modifier, tone = 1) {
         Icon(ImageVector.vectorResource(AppIcons.Add), null, Modifier.size(44.dp))
     }
 }
@@ -1096,16 +1092,22 @@ private fun NewPlaylistTile(signedIn: Boolean, onClick: () -> Unit, modifier: Mo
 @Composable
 private fun LikedTile(count: Int, onClick: () -> Unit, modifier: Modifier = Modifier) {
     ActionTile("Liked Music", if (count == 0) "Auto playlist" else com.opentune.i18n.Tr.f("Auto playlist · {0} songs", count), onClick, modifier,
-        background = Brush.verticalGradient(listOf(Color(0xFF8C6AF0), Color(0xFFF95AAE)))) {
-        Icon(ImageVector.vectorResource(AppIcons.ThumbUp), null, Modifier.size(72.dp), tint = Color.White)
+        background = Brush.verticalGradient(listOf(Color(0xFF8C6AF0), Color(0xFFF95AAE))), tone = 0) {
+        // In the Material look the thumb takes the tonal card's own ink.
+        val expressive = com.opentune.ui.theme.expressiveLook()
+        Icon(ImageVector.vectorResource(AppIcons.ThumbUp), null, Modifier.size(if (expressive) 56.dp else 72.dp),
+            tint = if (expressive) androidx.compose.material3.LocalContentColor.current else Color.White)
     }
 }
 
 @Composable
-private fun TileText(title: String, subtitle: String) {
-    Text(title, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.titleSmall,
-        maxLines = 2, overflow = TextOverflow.Ellipsis)
-    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun TileText(title: String, subtitle: String, ink: Color? = null) {
+    // On a tonal card (the Material look) both lines take the card's ink, with room under them.
+    Text(title, Modifier.padding(top = 8.dp, start = if (ink != null) 4.dp else 0.dp), style = MaterialTheme.typography.titleSmall,
+        color = ink ?: Color.Unspecified, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    Text(subtitle, Modifier.padding(start = if (ink != null) 4.dp else 0.dp, bottom = if (ink != null) 4.dp else 0.dp),
+        style = MaterialTheme.typography.bodySmall, color = ink?.copy(alpha = 0.78f) ?: MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 @Composable
@@ -1127,9 +1129,9 @@ private fun PlaylistRow(
         if (cover != null) {
             cover()
         } else if (art != null) {
-            Artwork(art.artworkAt(CARD_ART_PX), Modifier.size(56.dp), RoundedCornerShape(14.dp))
+            Artwork(art.artworkAt(CARD_ART_PX), Modifier.size(56.dp), AppShapes.medium)
         } else {
-            Box(Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), Alignment.Center) {
+            Box(Modifier.size(56.dp).clip(AppShapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHigh), Alignment.Center) {
                 Icon(ImageVector.vectorResource(AppIcons.QueueMusic), null)
             }
         }
@@ -1162,7 +1164,7 @@ private fun PlaylistLine(row: LibraryPlaylistRow, modifier: Modifier = Modifier)
 @Composable
 private fun ActionLine(icon: ImageVector?, title: String, subtitle: String, picture: (@Composable () -> Unit)? = null, onClick: () -> Unit) {
     PlaylistRow(null, title, subtitle, onClick, cover = {
-        Box(Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)).background(MaterialTheme.colorScheme.surfaceContainerHigh), Alignment.Center) {
+        Box(Modifier.size(56.dp).clip(AppShapes.medium).background(MaterialTheme.colorScheme.surfaceContainerHigh), Alignment.Center) {
             if (picture != null) picture() else if (icon != null) Icon(icon, null, Modifier.size(26.dp))
         }
     })
@@ -1201,11 +1203,18 @@ private fun PlaylistTile(row: LibraryPlaylistRow, modifier: Modifier = Modifier)
         // The playlist's page grows out of its cover (see CoverMorph).
         val morph = com.opentune.ui.components.rememberCoverMorph(row.pin, MaterialTheme.shapes.medium)
         val cover = Modifier.fillMaxWidth().aspectRatio(1f).coverMorphCard(morph)
-        Column(Modifier.clip(MaterialTheme.shapes.medium).then(Modifier.menuClickable(onClick = { morph?.tap(); row.onClick() }, onLongClick = onLongClick)).padding(6.dp)) {
+        // In the Material look each tile is a rounded card around its cover.
+        val card = if (com.opentune.ui.theme.expressiveLook()) com.opentune.ui.theme.expressiveCard() else null
+        Column(
+            Modifier.clip(if (card != null) MaterialTheme.shapes.large else MaterialTheme.shapes.medium)
+                .then(if (card != null) Modifier.background(card.first) else Modifier)
+                .then(Modifier.menuClickable(onClick = { morph?.tap(); row.onClick() }, onLongClick = onLongClick))
+                .padding(if (card != null) 8.dp else 6.dp),
+        ) {
             if (row.local != null && row.url == null) com.opentune.ui.components.PlaylistCover(row.title,
                 row.local.songs.map { it.thumbnailUrl }, cover, MaterialTheme.shapes.medium, named = false)
             else Artwork(row.url.artworkAt(CARD_ART_PX), cover, MaterialTheme.shapes.medium)
-            TileText(row.title, if (row.local != null) "${row.source} · ${row.subtitle}" else row.subtitle)
+            TileText(row.title, if (row.local != null) "${row.source} · ${row.subtitle}" else row.subtitle, card?.second)
         }
     }
 }
@@ -1255,7 +1264,7 @@ private fun PinnableRow(pin: String, modifier: Modifier = Modifier, content: @Co
     val pinned = AppSettings.ui.collectAsState().value.pinnedPlaylists.contains(pin)
     Box(modifier) {
         content { menu = true }
-        androidx.compose.material3.DropdownMenu(menu, { menu = false }, shape = RoundedCornerShape(20.dp)) {
+        androidx.compose.material3.DropdownMenu(menu, { menu = false }, shape = AppShapes.large) {
             androidx.compose.material3.DropdownMenuItem(
                 text = { Text(if (pinned) "Unpin" else "Pin to the top") },
                 leadingIcon = { Icon(ImageVector.vectorResource(AppIcons.PushPin), null) },
@@ -1277,7 +1286,7 @@ internal fun SourceTag(name: String, modifier: Modifier = Modifier) {
         color = SpotifyGreen,
         maxLines = 1,
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(AppShapes.extraSmall)
             .background(SpotifyGreen.copy(alpha = 0.16f))
             .padding(horizontal = 6.dp, vertical = 1.dp),
     )
@@ -1710,7 +1719,8 @@ fun LikedScreen(contentPadding: PaddingValues, actions: SongActions, onBack: () 
     LaunchedEffect(searching, query) {
         if (searching) listState.scrollToItem(0)
     }
-    val shown = remember(songs, query, order) {
+    val years = com.opentune.ui.browse.rememberReleaseYears(order, songs)
+    val shown = remember(songs, query, order, years.takeIf { order == com.opentune.ui.browse.ListOrder.RELEASE }) {
         val q = query.trim()
         val found = if (q.isEmpty()) songs else songs.filter { it.title.contains(q, true) || it.artist.contains(q, true) }
         when (order) {
@@ -1719,6 +1729,7 @@ fun LikedScreen(contentPadding: PaddingValues, actions: SongActions, onBack: () 
             com.opentune.ui.browse.ListOrder.RECENT -> found
             com.opentune.ui.browse.ListOrder.A_TO_Z -> found.sortedBy { it.title.lowercase() }
             com.opentune.ui.browse.ListOrder.Z_TO_A -> found.sortedByDescending { it.title.lowercase() }
+            else -> order.grouped(found, years) { it }
         }
     }
     val selectionRows = remember(shown) { shown.map { it.videoId to it } }
@@ -1732,106 +1743,106 @@ fun LikedScreen(contentPadding: PaddingValues, actions: SongActions, onBack: () 
         null
     }
     androidx.compose.runtime.CompositionLocalProvider(LocalDownloadList provides remember(songs, likedCoverUrl) { DownloadedListInfo("liked", com.opentune.i18n.Tr.t("Liked Music"), "", likedCoverUrl ?: songs.firstOrNull()?.thumbnailUrl, songs.map { it.videoId }) }) {
-    com.opentune.ui.browse.ListPageTint(coverUrl = likedCoverUrl, seed = LIKED_SEED) {
-        // The page's menu is composed inside the tint, so its sheet wears the page's colours.
-        if (moreOpen) LikedMoreSheet(songs, actions) { moreOpen = false }
-        // The page's wash is recorded for the glass buttons in its header.
-        androidx.compose.runtime.CompositionLocalProvider(com.opentune.ui.components.LocalSongSelection provides selection) { com.opentune.ui.components.PageBackdropScope {
-            com.opentune.ui.components.GlassPage(Modifier.fillMaxSize().dismissPlaylistSearch(search), overlay = {
-                com.opentune.ui.browse.PlaylistSearchHeader(search) {
-                    val returning = com.opentune.ui.browse.rememberSearchReturn(search, listState) { i, o -> i > 0 || o > heroHeightPx - barHeightPx }
-                    val topSolid = searching || barSolid || returning
-                    TopNavBar("Liked Music", topSolid, onBack) {
-                        Row(Modifier.height(48.dp).then(if (topSolid) Modifier else Modifier.glass(androidx.compose.foundation.shape.CircleShape)).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { if (searching) search.close() else search.open = true }) {
-                                Icon(if (searching) ImageVector.vectorResource(AppIcons.Close) else ImageVector.vectorResource(AppIcons.Search), "Search this list")
+        com.opentune.ui.browse.ListPageTint(coverUrl = likedCoverUrl, seed = LIKED_SEED) {
+            // The page's menu is composed inside the tint, so its sheet wears the page's colours.
+            if (moreOpen) LikedMoreSheet(songs, actions) { moreOpen = false }
+            // The page's wash is recorded for the glass buttons in its header.
+            androidx.compose.runtime.CompositionLocalProvider(com.opentune.ui.components.LocalSongSelection provides selection) { com.opentune.ui.components.PageBackdropScope {
+                com.opentune.ui.components.GlassPage(Modifier.fillMaxSize().dismissPlaylistSearch(search), overlay = {
+                    com.opentune.ui.browse.PlaylistSearchHeader(search) {
+                        val returning = com.opentune.ui.browse.rememberSearchReturn(search, listState) { i, o -> i > 0 || o > heroHeightPx - barHeightPx }
+                        val topSolid = searching || barSolid || returning
+                        TopNavBar("Liked Music", topSolid, onBack) {
+                            Row(Modifier.height(48.dp).then(if (topSolid) Modifier else Modifier.glass(androidx.compose.foundation.shape.CircleShape)).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { if (searching) search.close() else search.open = true }) {
+                                    Icon(if (searching) ImageVector.vectorResource(AppIcons.Close) else ImageVector.vectorResource(AppIcons.Search), "Search this list")
+                                }
+                                Box {
+                                    IconButton(onClick = { sortOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort") }
+                                    com.opentune.ui.browse.ListSortMenu(sortOpen, order, onPick = { order = it; sortOpen = false }, onDismiss = { sortOpen = false })
+                                }
+                                IconButton(onClick = { moreOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.MoreHoriz), "More") }
                             }
-                            Box {
-                                IconButton(onClick = { sortOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort") }
-                                com.opentune.ui.browse.ListSortMenu(sortOpen, order, onPick = { order = it; sortOpen = false }, onDismiss = { sortOpen = false })
+                        }
+                    }
+                    com.opentune.ui.components.SongSelectionBar(
+                        selection,
+                        rows = selectionRows,
+                        onAddToQueue = { picked -> picked.forEach(actions.addToQueue) },
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        onRemove = { keys ->
+                            val gone = songs.filter { it.videoId in keys }
+                            gone.forEach { LibraryStore.setLiked(it, false) }
+                            com.opentune.data.Pills.done(com.opentune.i18n.Tr.f("Removed {0} from Liked", gone.size), context)
+                        },
+                        removeLabel = "Unlike",
+                    )
+                }) {
+                    // The cover's blur and fade behind the songs, when Settings ask for the cover-coloured page.
+                    com.opentune.ui.browse.ListPageWash()
+                    // The hero runs to the very top of the screen, so the list keeps only the
+                    // bottom inset (room for the dock); the hero carries its own top shade.
+                    com.opentune.ui.browse.ListPageList(
+                        state = listState,
+                        band = band,
+                        contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
+                        modifier = Modifier.fillMaxSize().playlistSearchResults(search),
+                        searching = searching,
+                        headerKey = "liked-hero",
+                        header = if (!storeReady) ({ LikedSkeleton(band, listState) }) else ({
+                            LikedHero(
+                                songs.firstOrNull(), songs.size, totalSeconds,
+                                onPlay = { actions.playAll(shown, 0, false, "Liked Music") },
+                                onShuffle = { actions.playAll(shown, 0, true, "Liked Music") },
+                                onSmartShuffle = { actions.smartShuffle(shown, "Liked Music") },
+                                showPause = actions.queueSource == "Liked Music" && actions.currentVideoId != null && actions.isSounding,
+                                onToggle = if (actions.queueSource == "Liked Music" && actions.currentVideoId != null) actions.togglePlayPause else null,
+                                busy = actions.queueSource == "Liked Music" && actions.currentVideoId != null && actions.isPlaying && !actions.isSounding,
+                                band = band,
+                                listState = listState,
+                            )
+                        }),
+                    ) {
+                        if (!storeReady) {
+                            items(8) { com.opentune.ui.components.SongRowPlaceholder() }
+                            return@ListPageList
+                        }
+                        if (songs.isEmpty()) {
+                            item {
+                                MessageState(ImageVector.vectorResource(AppIcons.Favorite), "No liked songs", Modifier.padding(top = 32.dp), message = "Tap the heart in the player, or Like in a song's menu.")
                             }
-                            IconButton(onClick = { moreOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.MoreHoriz), "More") }
+                            return@ListPageList
+                        }
+                        if (shown.isEmpty()) item { Text(com.opentune.ui.theme.tr("No matching songs"), Modifier.padding(24.dp)) }
+                        itemsIndexed(shown.take(shownCount), key = { _, s -> s.videoId }) { i, song ->
+                            SongListItem(
+                                song = song,
+                                onClick = { actions.playAll(shown, i, false, "Liked Music") },
+                                modifier = Modifier.animateItem(),
+                                isCurrent = song.videoId == actions.currentVideoId,
+                                isPlaying = actions.isPlaying,
+                                onPlayNext = { actions.playNext(song) },
+                                onAddToQueue = { actions.addToQueue(song) },
+                            )
+                        }
+                        if (shownCount < shown.size) {
+                            item(key = "liked-more") {
+                                // Reached the end of what's shown: the app's loader turns
+                                // for a beat, the next page lands, and the loader moves
+                                // down with the end (or is gone, on the last page).
+                                LaunchedEffect(shownCount) {
+                                    kotlinx.coroutines.delay(700)
+                                    shownCount = minOf(shownCount + PAGE_SIZE, shown.size)
+                                }
+                                Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+                                    com.opentune.ui.theme.AppLoading()
+                                }
+                            }
                         }
                     }
                 }
-                com.opentune.ui.components.SongSelectionBar(
-                    selection,
-                    rows = selectionRows,
-                    onAddToQueue = { picked -> picked.forEach(actions.addToQueue) },
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    onRemove = { keys ->
-                        val gone = songs.filter { it.videoId in keys }
-                        gone.forEach { LibraryStore.setLiked(it, false) }
-                        com.opentune.data.Pills.done(com.opentune.i18n.Tr.f("Removed {0} from Liked", gone.size), context)
-                    },
-                    removeLabel = "Unlike",
-                )
-            }) {
-                // The cover's blur and fade behind the songs, when Settings ask for the cover-coloured page.
-                com.opentune.ui.browse.ListPageWash()
-                // The hero runs to the very top of the screen, so the list keeps only the
-                // bottom inset (room for the dock); the hero carries its own top shade.
-                com.opentune.ui.browse.ListPageList(
-                    state = listState,
-                    band = band,
-                    contentPadding = PaddingValues(bottom = contentPadding.calculateBottomPadding()),
-                    modifier = Modifier.fillMaxSize().playlistSearchResults(search),
-                    searching = searching,
-                    headerKey = "liked-hero",
-                    header = if (!storeReady) ({ LikedSkeleton(band, listState) }) else ({
-                        LikedHero(
-                            songs.firstOrNull(), songs.size, totalSeconds,
-                            onPlay = { actions.playAll(shown, 0, false, "Liked Music") },
-                            onShuffle = { actions.playAll(shown, 0, true, "Liked Music") },
-                            onSmartShuffle = { actions.smartShuffle(shown, "Liked Music") },
-                            showPause = actions.queueSource == "Liked Music" && actions.currentVideoId != null && actions.isSounding,
-                            onToggle = if (actions.queueSource == "Liked Music" && actions.currentVideoId != null) actions.togglePlayPause else null,
-                            busy = actions.queueSource == "Liked Music" && actions.currentVideoId != null && actions.isPlaying && !actions.isSounding,
-                            band = band,
-                            listState = listState,
-                        )
-                    }),
-                ) {
-                    if (!storeReady) {
-                        items(8) { com.opentune.ui.components.SongRowPlaceholder() }
-                        return@ListPageList
-                    }
-                    if (songs.isEmpty()) {
-                        item {
-                            MessageState(ImageVector.vectorResource(AppIcons.Favorite), "No liked songs", Modifier.padding(top = 32.dp), message = "Tap the heart in the player, or Like in a song's menu.")
-                        }
-                        return@ListPageList
-                    }
-                    if (shown.isEmpty()) item { Text(com.opentune.ui.theme.tr("No matching songs"), Modifier.padding(24.dp)) }
-                    itemsIndexed(shown.take(shownCount), key = { _, s -> s.videoId }) { i, song ->
-                        SongListItem(
-                            song = song,
-                            onClick = { actions.playAll(shown, i, false, "Liked Music") },
-                            modifier = Modifier.animateItem(),
-                            isCurrent = song.videoId == actions.currentVideoId,
-                            isPlaying = actions.isPlaying,
-                            onPlayNext = { actions.playNext(song) },
-                            onAddToQueue = { actions.addToQueue(song) },
-                        )
-                    }
-                    if (shownCount < shown.size) {
-                        item(key = "liked-more") {
-                            // Reached the end of what's shown: the app's loader turns
-                            // for a beat, the next page lands, and the loader moves
-                            // down with the end (or is gone, on the last page).
-                            LaunchedEffect(shownCount) {
-                                kotlinx.coroutines.delay(700)
-                                shownCount = minOf(shownCount + PAGE_SIZE, shown.size)
-                            }
-                            Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                                androidx.compose.material3.CircularProgressIndicator()
-                            }
-                        }
-                    }
-                }
-            }
-        } }
-    }
+            } }
+        }
     }
 }
 
@@ -1904,8 +1915,8 @@ private fun LikedSkeleton(band: com.opentune.ui.components.RubberBandOverscroll?
             com.opentune.ui.components.Placeholder(Modifier.width(200.dp).height(26.dp))
             com.opentune.ui.components.Placeholder(Modifier.padding(top = 10.dp).width(140.dp).height(16.dp))
             Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)) {
-                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), androidx.compose.foundation.shape.RoundedCornerShape(26.dp))
-                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), androidx.compose.foundation.shape.RoundedCornerShape(26.dp))
+                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), CircleShape)
+                com.opentune.ui.components.Placeholder(Modifier.weight(1f).height(52.dp), CircleShape)
             }
             Spacer(Modifier.height(16.dp))
         }
@@ -2073,7 +2084,8 @@ fun LocalPlaylistScreen(id: String, contentPadding: PaddingValues, actions: Song
     LaunchedEffect(searching, query) {
         if (searching) listState.scrollToItem(0)
     }
-    val matching = remember(songs, query, order) {
+    val years = com.opentune.ui.browse.rememberReleaseYears(order, songs)
+    val matching = remember(songs, query, order, years.takeIf { order == com.opentune.ui.browse.ListOrder.RELEASE }) {
         val found = songs.indices.filter { songs[it].title.contains(query.trim(), true) || songs[it].artist.contains(query.trim(), true) }
         when (order) {
             com.opentune.ui.browse.ListOrder.DEFAULT -> found
@@ -2084,6 +2096,7 @@ fun LocalPlaylistScreen(id: String, contentPadding: PaddingValues, actions: Song
                 else found.asReversed()
             com.opentune.ui.browse.ListOrder.A_TO_Z -> found.sortedBy { songs[it].title.lowercase() }
             com.opentune.ui.browse.ListOrder.Z_TO_A -> found.sortedByDescending { songs[it].title.lowercase() }
+            else -> order.grouped(found, years) { songs[it] }
         }
     }
     val shown = matching.map(songs::get)
@@ -2200,134 +2213,134 @@ fun LocalPlaylistScreen(id: String, contentPadding: PaddingValues, actions: Song
     // The page's background as Settings ask for it, from the playlist's cover or its first song's.
     // Songs downloaded from this playlist are kept under it in Downloads (whole, or past five one by one).
     androidx.compose.runtime.CompositionLocalProvider(LocalDownloadList provides remember(playlist.id, playlist.name, pageCoverUrl, songs) { DownloadedListInfo(playlist.id, playlist.name, "", pageCoverUrl ?: songs.firstOrNull()?.thumbnailUrl, songs.map { it.videoId }) }) {
-    com.opentune.ui.browse.ListPageTint(coverUrl = pageCoverUrl ?: playlist.songs.firstOrNull()?.thumbnailUrl) {
-        // The page's menu is composed inside the tint, so its sheet wears the page's colours.
-        if (moreOpen) LocalListMoreSheet(playlist, songs, actions,
-            onRefresh = {
-                // Reading the cookie starts the WebView engine: off the main thread.
-                if (playlist.spotifyId != null) scope.launch(kotlinx.coroutines.Dispatchers.IO) { com.opentune.ui.spotify.SpotifyConnection.checkPlaylists() }
-                else if (signedIn && remoteId != null) PlaylistSync.refresh(id)
-            },
-            onAddSongs = { adding = true }, onRename = { renaming = true }, onDelete = { deleting = true },
-            onShare = share, onPrivacy = if (online) ({ choosingPrivacy = true }) else null, onDismiss = { moreOpen = false })
-        // The page's wash is recorded for the glass buttons in its header.
-        androidx.compose.runtime.CompositionLocalProvider(com.opentune.ui.components.LocalSongSelection provides selection) { com.opentune.ui.components.PageBackdropScope {
-            com.opentune.ui.components.GlassPage(Modifier.fillMaxSize().dismissPlaylistSearch(search), overlay = {
-                com.opentune.ui.browse.PlaylistSearchHeader(search) {
-                    val density = androidx.compose.ui.platform.LocalDensity.current
-                    val heroPx = with(density) { com.opentune.ui.browse.collectionHeroHeight().roundToPx() }
-                    val pastHero by remember(listState, heroPx) {
-                        androidx.compose.runtime.derivedStateOf {
-                            listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > heroPx - with(density) { 56.dp.roundToPx() }
+        com.opentune.ui.browse.ListPageTint(coverUrl = pageCoverUrl ?: playlist.songs.firstOrNull()?.thumbnailUrl) {
+            // The page's menu is composed inside the tint, so its sheet wears the page's colours.
+            if (moreOpen) LocalListMoreSheet(playlist, songs, actions,
+                onRefresh = {
+                    // Reading the cookie starts the WebView engine: off the main thread.
+                    if (playlist.spotifyId != null) scope.launch(kotlinx.coroutines.Dispatchers.IO) { com.opentune.ui.spotify.SpotifyConnection.checkPlaylists() }
+                    else if (signedIn && remoteId != null) PlaylistSync.refresh(id)
+                },
+                onAddSongs = { adding = true }, onRename = { renaming = true }, onDelete = { deleting = true },
+                onShare = share, onPrivacy = if (online) ({ choosingPrivacy = true }) else null, onDismiss = { moreOpen = false })
+            // The page's wash is recorded for the glass buttons in its header.
+            androidx.compose.runtime.CompositionLocalProvider(com.opentune.ui.components.LocalSongSelection provides selection) { com.opentune.ui.components.PageBackdropScope {
+                com.opentune.ui.components.GlassPage(Modifier.fillMaxSize().dismissPlaylistSearch(search), overlay = {
+                    com.opentune.ui.browse.PlaylistSearchHeader(search) {
+                        val density = androidx.compose.ui.platform.LocalDensity.current
+                        val heroPx = with(density) { com.opentune.ui.browse.collectionHeroHeight().roundToPx() }
+                        val pastHero by remember(listState, heroPx) {
+                            androidx.compose.runtime.derivedStateOf {
+                                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > heroPx - with(density) { 56.dp.roundToPx() }
+                            }
+                        }
+                        val returning = com.opentune.ui.browse.rememberSearchReturn(search, listState) { i, o -> i > 0 || o > heroPx - with(density) { 56.dp.roundToPx() } }
+                        val barSolid = searching || pastHero || returning
+                        TopNavBar(playlist.name, barSolid, onBack) {
+                            Row(Modifier.height(48.dp).then(if (barSolid) Modifier else Modifier.glass(androidx.compose.foundation.shape.CircleShape)).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = { if (searching) search.close() else search.open = true }) {
+                                    Icon(if (searching) ImageVector.vectorResource(AppIcons.Close) else ImageVector.vectorResource(AppIcons.Search), "Search this list")
+                                }
+                                Box {
+                                    IconButton(onClick = { sortOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort") }
+                                    com.opentune.ui.browse.ListSortMenu(sortOpen, order, onPick = { order = it; sortOpen = false }, onDismiss = { sortOpen = false })
+                                }
+                                IconButton(onClick = { moreOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.MoreHoriz), "More") }
+                            }
                         }
                     }
-                    val returning = com.opentune.ui.browse.rememberSearchReturn(search, listState) { i, o -> i > 0 || o > heroPx - with(density) { 56.dp.roundToPx() } }
-                    val barSolid = searching || pastHero || returning
-                    TopNavBar(playlist.name, barSolid, onBack) {
-                        Row(Modifier.height(48.dp).then(if (barSolid) Modifier else Modifier.glass(androidx.compose.foundation.shape.CircleShape)).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(onClick = { if (searching) search.close() else search.open = true }) {
-                                Icon(if (searching) ImageVector.vectorResource(AppIcons.Close) else ImageVector.vectorResource(AppIcons.Search), "Search this list")
+                    val selectKeys = songRowKeys
+                    com.opentune.ui.components.SongSelectionBar(
+                        selection,
+                        rows = shown.indices.map { i -> selectKeys[matching[i]] to shown[i] },
+                        onAddToQueue = { picked -> picked.forEach(actions.addToQueue) },
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        // Out of this playlist, from the bottom up so each place still points at its song.
+                        onRemove = if (playlist.spotifyId == null) ({ keys ->
+                            val at = songs.indices.filter { selectKeys[it] in keys }.sortedDescending()
+                            at.forEach { LibraryStore.removeFromPlaylist(id, it) }
+                            com.opentune.data.Pills.done(com.opentune.i18n.Tr.f("Removed {0} from {1}", at.size, playlist.name), context)
+                        }) else null,
+                        removeLabel = "Remove",
+                    )
+                }) {
+                    // The cover's blur and fade behind the songs, when Settings ask for the cover-coloured page.
+                    com.opentune.ui.browse.ListPageWash()
+                    var shownCount by remember { androidx.compose.runtime.mutableIntStateOf(PAGE_SIZE) }
+                    val paged = shown.take(shownCount)
+                    com.opentune.ui.browse.ListPageList(
+                        state = listState,
+                        band = band,
+                        contentPadding = if (searching) PaddingValues(bottom = 16.dp) else PaddingValues(bottom = contentPadding.calculateBottomPadding()),
+                        modifier = Modifier.fillMaxSize().playlistSearchResults(search),
+                        searching = searching,
+                        header = {
+                            PlaylistHero(
+                                name = playlist.name,
+                                source = if (playlist.spotifyId != null) "" else if (playlist.synced) "YouTube Music" else "On this phone",
+                                meta = (if (playlist.spotifyId != null) "Spotify · " else "") + com.opentune.ui.browse.playlistMeta(songs),
+                                coverUrl = pageCoverUrl,
+                                songs = songs,
+                                buttons = {
+                                    com.opentune.ui.browse.ListPlayRow(
+                                        enabled = shown.isNotEmpty(),
+                                        saved = false,
+                                        onPlay = { actions.playAll(shown, 0, false, playlist.name) },
+                                        onShuffle = { actions.playAll(shown, 0, true, playlist.name) },
+                                        onSmartShuffle = { actions.smartShuffle(shown, playlist.name) },
+                                        showPause = actions.queueSource == playlist.name && actions.currentVideoId != null && actions.isSounding,
+                                        onToggle = if (actions.queueSource == playlist.name && actions.currentVideoId != null) actions.togglePlayPause else null,
+                                        busy = actions.queueSource == playlist.name && actions.currentVideoId != null && actions.isPlaying && !actions.isSounding,
+                                        onSave = if (playlist.spotifyId == null) ({ adding = true }) else null,
+                                        modifier = Modifier.fillMaxWidth(),
+                                        actionLabel = "Add songs",
+                                    )
+                                },
+                                tools = tools,
+                                status = if (playlist.spotifyId == null) status else null,
+                                band = band,
+                                listState = listState,
+                            )
+                        },
+                    ) {
+                        if (songs.isEmpty()) {
+                            item {
+                                MessageState(ImageVector.vectorResource(AppIcons.QueueMusic), "Nothing here yet", Modifier.padding(top = 32.dp), message = if (playlist.spotifyId != null) "Songs added in Spotify appear after the next sync." else "Add songs here, or use Add to playlist in any song's menu.")
                             }
-                            Box {
-                                IconButton(onClick = { sortOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.Sort), "Sort") }
-                                com.opentune.ui.browse.ListSortMenu(sortOpen, order, onPick = { order = it; sortOpen = false }, onDismiss = { sortOpen = false })
+                            return@ListPageList
+                        }
+                        // Keyed by the song (and which copy of it), not its place, so a row taken out pops
+                        // alone and the rows below slide up rather than every row after it being redrawn.
+                        if (shown.isEmpty()) item { Text(com.opentune.ui.theme.tr("No matching songs"), Modifier.padding(24.dp)) }
+                        val keys = songRowKeys
+                        itemsIndexed(paged, key = { i, _ -> keys[matching[i]] }) { i, song ->
+                            SongListItem(
+                                song = song,
+                                onClick = { actions.playAll(shown, i, false, playlist.name) },
+                                modifier = Modifier.animateItem(),
+                                isCurrent = song.videoId == actions.currentVideoId,
+                                isPlaying = actions.isPlaying,
+                                onPlayNext = { actions.playNext(song) },
+                                onAddToQueue = { actions.addToQueue(song) },
+                                onRemoveFromPlaylist = if (playlist.spotifyId == null) ({ removeWithUndo(id, matching[i]) }) else null,
+                                // Swipe right to add to the queue, left to take it out of the playlist.
+                                onSwipeRemove = if (playlist.spotifyId == null) ({ removeWithUndo(id, matching[i]) }) else null,
+                                selectKey = keys[matching[i]],
+                            )
+                        }
+                        if (shownCount < shown.size) item(key = "playlist-more") {
+                            LaunchedEffect(shownCount) {
+                                kotlinx.coroutines.delay(700)
+                                shownCount += PAGE_SIZE
                             }
-                            IconButton(onClick = { moreOpen = true }) { Icon(ImageVector.vectorResource(AppIcons.MoreHoriz), "More") }
+                            Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                                com.opentune.ui.theme.AppLoading()
+                            }
                         }
                     }
                 }
-                val selectKeys = songRowKeys
-                com.opentune.ui.components.SongSelectionBar(
-                    selection,
-                    rows = shown.indices.map { i -> selectKeys[matching[i]] to shown[i] },
-                    onAddToQueue = { picked -> picked.forEach(actions.addToQueue) },
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    // Out of this playlist, from the bottom up so each place still points at its song.
-                    onRemove = if (playlist.spotifyId == null) ({ keys ->
-                        val at = songs.indices.filter { selectKeys[it] in keys }.sortedDescending()
-                        at.forEach { LibraryStore.removeFromPlaylist(id, it) }
-                        com.opentune.data.Pills.done(com.opentune.i18n.Tr.f("Removed {0} from {1}", at.size, playlist.name), context)
-                    }) else null,
-                    removeLabel = "Remove",
-                )
-            }) {
-                // The cover's blur and fade behind the songs, when Settings ask for the cover-coloured page.
-                com.opentune.ui.browse.ListPageWash()
-                var shownCount by remember { androidx.compose.runtime.mutableIntStateOf(PAGE_SIZE) }
-                val paged = shown.take(shownCount)
-                com.opentune.ui.browse.ListPageList(
-                    state = listState,
-                    band = band,
-                    contentPadding = if (searching) PaddingValues(bottom = 16.dp) else PaddingValues(bottom = contentPadding.calculateBottomPadding()),
-                    modifier = Modifier.fillMaxSize().playlistSearchResults(search),
-                    searching = searching,
-                    header = {
-                        PlaylistHero(
-                            name = playlist.name,
-                            source = if (playlist.spotifyId != null) "" else if (playlist.synced) "YouTube Music" else "On this phone",
-                            meta = (if (playlist.spotifyId != null) "Spotify · " else "") + com.opentune.ui.browse.playlistMeta(songs),
-                            coverUrl = pageCoverUrl,
-                            songs = songs,
-                            buttons = {
-                                com.opentune.ui.browse.ListPlayRow(
-                                    enabled = shown.isNotEmpty(),
-                                    saved = false,
-                                    onPlay = { actions.playAll(shown, 0, false, playlist.name) },
-                                    onShuffle = { actions.playAll(shown, 0, true, playlist.name) },
-                                    onSmartShuffle = { actions.smartShuffle(shown, playlist.name) },
-                                    showPause = actions.queueSource == playlist.name && actions.currentVideoId != null && actions.isSounding,
-                                    onToggle = if (actions.queueSource == playlist.name && actions.currentVideoId != null) actions.togglePlayPause else null,
-                                    busy = actions.queueSource == playlist.name && actions.currentVideoId != null && actions.isPlaying && !actions.isSounding,
-                                    onSave = if (playlist.spotifyId == null) ({ adding = true }) else null,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    actionLabel = "Add songs",
-                                )
-                            },
-                            tools = tools,
-                            status = if (playlist.spotifyId == null) status else null,
-                            band = band,
-                            listState = listState,
-                        )
-                    },
-                ) {
-                    if (songs.isEmpty()) {
-                        item {
-                            MessageState(ImageVector.vectorResource(AppIcons.QueueMusic), "Nothing here yet", Modifier.padding(top = 32.dp), message = if (playlist.spotifyId != null) "Songs added in Spotify appear after the next sync." else "Add songs here, or use Add to playlist in any song's menu.")
-                        }
-                        return@ListPageList
-                    }
-                    // Keyed by the song (and which copy of it), not its place, so a row taken out pops
-                    // alone and the rows below slide up rather than every row after it being redrawn.
-                    if (shown.isEmpty()) item { Text(com.opentune.ui.theme.tr("No matching songs"), Modifier.padding(24.dp)) }
-                    val keys = songRowKeys
-                    itemsIndexed(paged, key = { i, _ -> keys[matching[i]] }) { i, song ->
-                        SongListItem(
-                            song = song,
-                            onClick = { actions.playAll(shown, i, false, playlist.name) },
-                            modifier = Modifier.animateItem(),
-                            isCurrent = song.videoId == actions.currentVideoId,
-                            isPlaying = actions.isPlaying,
-                            onPlayNext = { actions.playNext(song) },
-                            onAddToQueue = { actions.addToQueue(song) },
-                            onRemoveFromPlaylist = if (playlist.spotifyId == null) ({ removeWithUndo(id, matching[i]) }) else null,
-                            // Swipe right to add to the queue, left to take it out of the playlist.
-                            onSwipeRemove = if (playlist.spotifyId == null) ({ removeWithUndo(id, matching[i]) }) else null,
-                            selectKey = keys[matching[i]],
-                        )
-                    }
-                    if (shownCount < shown.size) item(key = "playlist-more") {
-                        LaunchedEffect(shownCount) {
-                            kotlinx.coroutines.delay(700)
-                            shownCount += PAGE_SIZE
-                        }
-                        Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                            androidx.compose.material3.CircularProgressIndicator()
-                        }
-                    }
-                }
-            }
-        } }
-    }
+            } }
+        }
     }
 }
 

@@ -1,5 +1,7 @@
 package com.opentune.ui.player
 
+import com.opentune.ui.theme.AppShapes
+
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -281,7 +283,7 @@ internal fun ColumnScope.CommentsContent(
     }
 
     when {
-        loading -> Box(Modifier.fillMaxWidth().weight(1f), Alignment.Center) { CircularProgressIndicator() }
+        loading -> Box(Modifier.fillMaxWidth().weight(1f), Alignment.Center) { com.opentune.ui.theme.AppLoading() }
         failed -> Note("Comments didn't load. Check the connection and try again.", Modifier.weight(1f))
         thread?.first == null -> Note("Comments are turned off for this song on YouTube.", Modifier.weight(1f))
         comments.isEmpty() -> Note("No comments yet.", Modifier.weight(1f))
@@ -426,7 +428,8 @@ private fun CommentRow(
 }
 
 /** The shape a tapped like, Reply or replies label lights up in. */
-private val Tap = RoundedCornerShape(8.dp)
+private val Tap: androidx.compose.foundation.shape.CornerBasedShape
+    @androidx.compose.runtime.Composable @androidx.compose.runtime.ReadOnlyComposable get() = com.opentune.ui.theme.AppShapes.extraSmall
 
 /**
  * A box for a new comment, or a reply to [replyingTo]; [onPost] sends it and answers with
@@ -463,7 +466,7 @@ private fun Composer(
                 placeholder = { Text(if (replyingTo != null) "Add a reply" else "Add a comment") },
                 maxLines = 4,
                 isError = error != null,
-                shape = RoundedCornerShape(24.dp),
+                shape = AppShapes.large,
             )
             IconButton(enabled = text.text.isNotBlank() && !busy, onClick = {
                 busy = true

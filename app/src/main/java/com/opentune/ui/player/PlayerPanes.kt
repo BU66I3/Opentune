@@ -1,5 +1,7 @@
 package com.opentune.ui.player
 
+import com.opentune.ui.theme.AppShapes
+
 import com.opentune.ui.components.posterGlass
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.layout.positionInParent
@@ -47,6 +49,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -61,12 +64,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
+import com.opentune.data.lyrics.LyricLine
 import com.opentune.data.lyrics.sungUntilMs
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -79,6 +84,7 @@ import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.graphics.Brush
@@ -228,7 +234,7 @@ fun QueuePane(
         if (played.isNotEmpty()) {
             item(key = "played-label") {
                 Row(
-                    Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    Modifier.fillMaxWidth().clip(AppShapes.small)
                         .clickable(onClickLabel = if (playedOpen) "Hide played songs" else "Show played songs") { playedOpen = !playedOpen }
                         .padding(vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -316,11 +322,13 @@ fun QueuePane(
                                 onDragEnd = {
                                     val from = dragStartPos
                                     val to = order.indexOf(index)
-                                    if (from >= 0 && to >= 0 && from != to) {
-                                        val move = queueDragMove(dragStartOrder, from, to, currentUpNext)
-                                        if (move != null) currentOnMove(move.first, move.second)
-                                        else { order.clear(); order.addAll(currentUpNext) }
-                                    }
+                                    val move = queueDragMove(dragStartOrder, from, to, currentUpNext)
+                                    if (move != null) currentOnMove(move.first, move.second)
+                                    // Nothing moved (let go short of another row, too): the rows go back to Up next
+                                    // as it is now. It may have moved on while the row was held (the song ended, radio
+                                    // came in), which the rows don't follow mid-drag; kept as they were, they went on
+                                    // listing the song now playing as still to come until the queue next changed.
+                                    else if (order.toList() != currentUpNext) { order.clear(); order.addAll(currentUpNext) }
                                     // From where the finger let go into the row's place.
                                     val left = dragOffset
                                     val key = currentRowKey
@@ -396,7 +404,7 @@ private fun QueueMenu(songs: List<Song>, canClear: Boolean, onClear: () -> Unit)
         IconButton(onClick = { open = true }) {
             Icon(ImageVector.vectorResource(AppIcons.MoreVert), com.opentune.ui.theme.tr("Queue options"), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        androidx.compose.material3.DropdownMenu(open, { open = false }, shape = RoundedCornerShape(20.dp)) {
+        androidx.compose.material3.DropdownMenu(open, { open = false }, shape = AppShapes.large) {
             if (songs.isNotEmpty()) androidx.compose.material3.DropdownMenuItem(
                 text = { Text(com.opentune.ui.theme.tr("Save queue as playlist")) },
                 leadingIcon = { Icon(ImageVector.vectorResource(AppIcons.PlaylistAdd), null) },
@@ -422,12 +430,12 @@ private fun PaneLabel(text: String) {
 @Composable
 private fun QueueRow(song: Song, isCurrent: Boolean, isPlaying: Boolean, handle: Boolean, onClick: () -> Unit, onRemove: (() -> Unit)?) {
     Row(
-        Modifier.fillMaxWidth().height(QUEUE_ROW).clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick),
+        Modifier.fillMaxWidth().height(QUEUE_ROW).clip(AppShapes.small).clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (handle) Icon(ImageVector.vectorResource(AppIcons.DragHandle), "Drag to reorder", Modifier.padding(end = 10.dp).size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.size(50.dp)) {
-            Artwork(song.thumbnailUrl.artworkAt(ROW_ART_PX), Modifier.fillMaxHeight().width(50.dp), RoundedCornerShape(8.dp))
+            Artwork(song.thumbnailUrl.artworkAt(ROW_ART_PX), Modifier.fillMaxHeight().width(50.dp), AppShapes.extraSmall)
         }
         Column(Modifier.weight(1f).padding(start = 14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -487,7 +495,9 @@ fun LyricPreview(
         }
     }
     val alpha by androidx.compose.animation.core.animateFloatAsState(if (resting) 0.5f else 1f, label = "previewRest")
-    Row(modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpen).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+    // Reduced motion keeps the line still and ellipsized, as it always was.
+    val still = AppSettings.ui.collectAsState().value.reduceAnimation
+    Row(modifier.clip(AppShapes.small).clickable(onClick = onOpen).padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
         // Each new line flips in: up from below while the last one goes up and out.
         androidx.compose.animation.AnimatedContent(
             current,
@@ -499,9 +509,190 @@ fun LyricPreview(
             label = "previewLine",
             modifier = Modifier.weight(1f, fill = false),
         ) { l ->
-            SungLine(l, pos, MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), Modifier.graphicsLayer { this.alpha = alpha })
+            if (still) {
+                SungLine(l, pos, MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), Modifier.graphicsLayer { this.alpha = alpha })
+            } else {
+                TrackingLine(l, pos, MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), Modifier.graphicsLayer { this.alpha = alpha })
+            }
         }
-        Icon(ImageVector.vectorResource(AppIcons.KeyboardArrowRight), "Open lyrics", Modifier.size(22.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/** How far into the room the sweep is kept while a long line slides: past the middle, so a little of what's coming stays in view. */
+private const val SWEEP_KEEP_FRACTION = 0.62f
+
+/** The sideways slide's follow time on a long line: a critically damped chase, so it trails the singing a little and never jumps. */
+private const val SLIDE_FOLLOW_SEC = 0.32f
+
+/** The follow time's budget as a share of the line's own span: a short line quickens the chase to the same share of itself, so the settle time fits inside the line however fast it is sung. */
+private const val SLIDE_FOLLOW_SPAN_SHARE = 0.16f
+
+/** A smoothstep of [x] clamped to 0..1: how a line-timed line's slide eases in and out. */
+private fun smoothstep01(x: Float): Float {
+    val t = x.coerceIn(0f, 1f)
+    return t * t * (3f - 2f * t)
+}
+
+/**
+ * The preview line where it's wider than its room: laid out whole instead of
+ * ellipsized, and slid sideways as it's sung. The slide chases where the
+ * singing has got to: the sweep's own front, kept a little past the middle
+ * of the room, where the source timed the words; the line's own progress
+ * through a smoothstep where it timed only the line. A critically damped
+ * follow does the chasing, so the slide glides after a seek instead of
+ * jumping, and the driver rests once it has settled instead of waking every
+ * frame. While the line overflows, its ends dissolve, each following how
+ * much of the line is hidden past it, so they ease in and out with the slide.
+ * The chase aims where the singing will be one lag from now rather than
+ * where it is: a damped follow trails a moving front by twice its follow
+ * time, and on a fast line that trail used to swallow the line's tail
+ * before it ever reached the room.
+ */
+@Composable
+private fun TrackingLine(
+    line: LyricLine,
+    position: () -> Long,
+    style: androidx.compose.ui.text.TextStyle,
+    modifier: Modifier = Modifier,
+) {
+    val rtl = remember(line) { com.opentune.data.lyrics.readsRightToLeft(line) }
+    val probe = remember(line) { SungLineProbe() }
+    var full by remember(line) { mutableFloatStateOf(0f) }
+    var room by remember { mutableFloatStateOf(0f) }
+    val scroll = remember(line) { mutableFloatStateOf(0f) }
+    val start = line.startMs
+    val end = line.sungUntilMs()
+    val karaoke = line.wordSynced && line.words.isNotEmpty()
+    // This line's chase: the follow time budgeted as a share of the line's
+    // own span, and the aim point one lag (twice the follow time) ahead of
+    // the singing, which cancels the trail a damped chase keeps behind a
+    // moving front.
+    val followSec = minOf(SLIDE_FOLLOW_SEC, (end - start).coerceAtLeast(0L) / 1000f * SLIDE_FOLLOW_SPAN_SHARE).coerceAtLeast(0.08f)
+    val leadMs = (2f * followSec * 1000f).toLong()
+
+    // The slide's driver: one frame loop per line, chasing the target below.
+    // It sleeps once it has settled — and while the song is paused, which
+    // shows here as the position standing still — so an idle line costs
+    // nothing, and a seek wakes it and is glided to, not jumped to.
+    LaunchedEffect(line) {
+        var value = 0f
+        var velocity = 0f
+        var placed = false
+        var lastMs = -1L
+        var lastPos = Long.MIN_VALUE
+        while (true) {
+            var settled = false
+            var hasOverflow = false
+            var posStill = false
+            withFrameMillis { frameMs ->
+                val dt = if (lastMs < 0L) 0.016f else ((frameMs - lastMs) / 1000f).coerceIn(0f, 0.064f)
+                lastMs = frameMs
+                val pos = position()
+                posStill = pos == lastPos
+                lastPos = pos
+                val overflow = (full - room).coerceAtLeast(0f)
+                hasOverflow = overflow > 0f
+                val target = when {
+                    overflow <= 0f || room <= 0f -> 0f
+                    // The front's own place in the text, held at the keep
+                    // fraction of the room from the end it's read from.
+                    karaoke -> (probe.headAheadX - (if (rtl) 1f - SWEEP_KEEP_FRACTION else SWEEP_KEEP_FRACTION) * room).coerceIn(0f, overflow)
+                    else -> {
+                        val span = (end - start).toFloat()
+                        val through = if (span <= 0f) {
+                            if (pos >= start) 1f else 0f
+                        } else {
+                            (pos + leadMs - start) / span
+                        }
+                        // Nothing for the line's first tenth, the whole slide
+                        // by eighty-five hundredths, eased at both ends.
+                        val eased = smoothstep01((through - 0.1f) / 0.75f)
+                        if (rtl) overflow * (1f - eased) else overflow * eased
+                    }
+                }
+                if (!placed && full > 0f && room > 0f) {
+                    // First measured frame: start where the song already is
+                    // (the far end for a right-to-left line), never glide there.
+                    value = target
+                    velocity = 0f
+                    placed = true
+                    settled = true
+                } else {
+                    // The exact step of a critically damped spring over dt.
+                    val omega = 1f / followSec
+                    val y = value - target
+                    val e = kotlin.math.exp(-omega * dt)
+                    val tmp = (velocity + omega * y) * dt
+                    value = target + (y + tmp) * e
+                    velocity = (velocity - omega * tmp) * e
+                    if (kotlin.math.abs(value - target) < 0.05f && kotlin.math.abs(velocity) < 1f) {
+                        value = target
+                        velocity = 0f
+                        settled = true
+                    }
+                }
+                if (value != scroll.floatValue) scroll.floatValue = value
+            }
+            if (settled && (!hasOverflow || posStill)) {
+                lastMs = -1L
+                delay(180)
+            }
+        }
+    }
+
+    Box(
+        Modifier.fillMaxWidth().clipToBounds().onSizeChanged { room = it.width.toFloat() }
+            .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                val overflow = full - room
+                if (overflow > 0f && room > 0f) {
+                    val fade = 28.dp.toPx()
+                    val shift = scroll.floatValue
+                    // Each end's dissolve follows how much of the line is hidden
+                    // past it, read from the slide itself so the two never
+                    // disagree: the end already sung through grows in over the
+                    // first fade's worth of slide, the end still to come melts
+                    // away as the tail arrives.
+                    val left = (shift / fade).coerceIn(0f, 1f)
+                    val right = ((overflow - shift) / fade).coerceIn(0f, 1f)
+                    if (left > 0f) {
+                        drawRect(
+                            brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                listOf(androidx.compose.ui.graphics.Color.Black.copy(alpha = left), androidx.compose.ui.graphics.Color.Transparent),
+                                startX = 0f,
+                                endX = fade,
+                            ),
+                            blendMode = androidx.compose.ui.graphics.BlendMode.DstOut,
+                        )
+                    }
+                    if (right > 0f) {
+                        drawRect(
+                            brush = androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                listOf(androidx.compose.ui.graphics.Color.Transparent, androidx.compose.ui.graphics.Color.Black.copy(alpha = right)),
+                                startX = size.width - fade,
+                                endX = size.width,
+                            ),
+                            blendMode = androidx.compose.ui.graphics.BlendMode.DstOut,
+                        )
+                    }
+                }
+            },
+    ) {
+        SungLine(
+            line, position, style,
+            modifier
+                // Measured without a width limit, so the line lays out whole;
+                // the box above is its room, and only the room is reported on.
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints.copy(maxWidth = androidx.compose.ui.unit.Constraints.Infinity))
+                    layout(minOf(placeable.width, constraints.maxWidth), placeable.height) { placeable.placeRelative(0, 0) }
+                }
+                .onSizeChanged { full = it.width.toFloat() }
+                .graphicsLayer { translationX = -scroll.floatValue },
+            probe = probe,
+            probeLeadMs = leadMs,
+        )
     }
 }
 
@@ -542,6 +733,10 @@ private fun FindingTheWords(modifier: Modifier = Modifier) {
 /** A round glass button that lights up while its mode is on. */
 @Composable
 fun GlassToggle(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit, size: androidx.compose.ui.unit.Dp = 52.dp) {
+    if (com.opentune.ui.theme.expressiveLook()) {
+        ExpressiveToggle(icon, label, selected, onClick, size)
+        return
+    }
     val bg by animateColorAsState(if (selected) Color.White.copy(alpha = 0.22f) else Color.Transparent, BUTTON_SETTLE, label = "toggle")
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val scale = pressScale(press, selected)
@@ -586,9 +781,14 @@ private fun pressScale(press: androidx.compose.foundation.interaction.Interactio
  */
 @Composable
 fun PillButton(icon: ImageVector, label: String, selected: Boolean, onClick: () -> Unit, width: androidx.compose.ui.unit.Dp = LocalPillSegmentWidth.current, enabled: Boolean = true) {
-    val bg by animateColorAsState(if (selected) Color.White.copy(alpha = 0.20f) else Color.Transparent, BUTTON_SETTLE, label = "pillButton")
+    // In the Material look a lit segment is filled with the secondary container, as a selected
+    // segment of an Expressive button group is.
+    val expressive = com.opentune.ui.theme.expressiveLook()
+    val lit = if (expressive) MaterialTheme.colorScheme.secondaryContainer else Color.White.copy(alpha = 0.20f)
+    val bg by animateColorAsState(if (selected) lit else Color.Transparent, BUTTON_SETTLE, label = "pillButton")
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val scale = pressScale(press, selected)
+    val ink = if (expressive && selected) MaterialTheme.colorScheme.onSecondaryContainer else androidx.compose.material3.LocalContentColor.current
     Box(
         Modifier.fillMaxHeight().width(width).segmentFill(bg)
             // No ripple: its square wash isn't shaped by the pill, and one left behind when the
@@ -597,7 +797,7 @@ fun PillButton(icon: ImageVector, label: String, selected: Boolean, onClick: () 
         contentAlignment = Alignment.Center,
     ) {
         // The segment's fill stays put in the pill; the icon is what gives under the finger.
-        Icon(icon, label, Modifier.size(24.dp).graphicsLayer { scaleX = scale.value; scaleY = scale.value })
+        Icon(icon, label, Modifier.size(24.dp).graphicsLayer { scaleX = scale.value; scaleY = scale.value }, tint = ink)
     }
 }
 
@@ -834,7 +1034,7 @@ fun ModesPill(
     val autoplay = far?.state?.autoplay ?: AppSettings.playback.collectAsState().value.autoplay
     val haptics = com.opentune.ui.components.rememberHaptics()
     val context = LocalContext.current
-    val shape = RoundedCornerShape(30.dp)
+    val shape = AppShapes.extraLarge
     Row(
         // In a morphing pill the pill's own outline does the rounding, so the lit end segments can reach it.
         Modifier.height(52.dp).then(if (filled) Modifier.clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh) else Modifier),
@@ -903,8 +1103,12 @@ private var smartHintShown = false
 
 @Composable
 private fun PillSegment(icon: ImageVector, label: String, active: Boolean, motion: SegmentMotion, badge: ImageVector? = null, enabled: Boolean = true, onClick: () -> Unit) {
-    val bg by animateColorAsState(if (active) Color.White.copy(alpha = 0.20f) else Color.Transparent, label = "seg")
-    val fg by animateColorAsState(if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant, label = "segFg")
+    // In the Material look an active mode is a filled tonal segment, as in an Expressive button group.
+    val expressive = com.opentune.ui.theme.expressiveLook()
+    val lit = if (expressive) MaterialTheme.colorScheme.secondaryContainer else Color.White.copy(alpha = 0.20f)
+    val litInk = if (expressive) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface
+    val bg by animateColorAsState(if (active) lit else Color.Transparent, label = "seg")
+    val fg by animateColorAsState(if (active) litInk else MaterialTheme.colorScheme.onSurfaceVariant, label = "segFg")
     val reduce = AppSettings.ui.collectAsState().value.reduceAnimation
     // Each change plays the segment's motion once: 0 at rest, through to 1 and back.
     val kick = remember { androidx.compose.animation.core.Animatable(0f) }

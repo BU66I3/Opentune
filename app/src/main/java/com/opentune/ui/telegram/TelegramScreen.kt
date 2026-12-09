@@ -1,5 +1,7 @@
 package com.opentune.ui.telegram
 
+import com.opentune.ui.theme.AppShapes
+
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -274,7 +276,7 @@ private fun QrStep(s: TelegramState.ScanQr) {
         Text("On another device where Telegram is signed in: Settings › Devices › Link Desktop Device, then scan this code.",
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-            Box(Modifier.size(240.dp).clip(RoundedCornerShape(16.dp)).background(Color.White).padding(16.dp)) {
+            Box(Modifier.size(240.dp).clip(AppShapes.medium).background(Color.White).padding(16.dp)) {
                 com.opentune.ui.together.QrCode(s.link, Modifier.fillMaxSize())
             }
         }
@@ -285,7 +287,7 @@ private fun QrStep(s: TelegramState.ScanQr) {
 @Composable
 private fun Waiting(text: String) {
     Column(Modifier.fillMaxWidth().padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        CircularProgressIndicator()
+        com.opentune.ui.theme.AppLoading()
         Text(text, style = MaterialTheme.typography.bodyLarge, textAlign = TextAlign.Center, color = MaterialTheme.colorScheme.onSurfaceVariant)
         StartOverButton()
     }
@@ -471,7 +473,7 @@ fun TelegramChatPicker(contentPadding: PaddingValues, onBack: () -> Unit) {
         val list = chats
         when {
             failed -> MessageState(ImageVector.vectorResource(AppIcons.CloudOff), "Couldn't load your chats", message = "Check your connection and try again.")
-            list == null -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            list == null -> Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) { com.opentune.ui.theme.AppLoading() }
             else -> {
                 com.opentune.ui.browse.ListSearchField(query, { query = it }, { query = "" }, Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
                 val shown = list.filter { query.isBlank() || it.title.contains(query.trim(), ignoreCase = true) }

@@ -3,6 +3,7 @@ package com.opentune.playback
 import kotlin.math.PI
 import kotlin.math.sin
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -25,7 +26,7 @@ class AudioLevelsTest {
         tone(0L, 60.0, 0.8f, 1.0)
         val heard = AudioLevels.at(500L)
         assertNotNull(heard)
-        assertTrue("bass ${heard!!.bass}", heard.bass > 0.3f)
+        assertTrue("level ${heard!!.level}", heard.level > 0.4f)
         // Before the song starts, and long past the measured second: nothing.
         assertNull(AudioLevels.at(-1_000L))
         assertNull(AudioLevels.at(5_000L))
@@ -38,8 +39,18 @@ class AudioLevelsTest {
         val seam = AudioLevels.atSmooth(1_000L)!!
         val loud = AudioLevels.atSmooth(1_500L)!!
         assertTrue("seam ${seam.level} between ${quiet.level} and ${loud.level}", seam.level > quiet.level && seam.level < loud.level)
-        assertTrue("dance ${loud.dance}", loud.dance > 0.3f)
+        // The loud section's attack is a hit and dances; the same loudness
+        // held steady settles — the dance answers hits, not loudness.
+        // The dance rises over a few slices rather than in one (no lunge), so the attack is
+        // its peak over the hit's first 100 ms.
+        val attack = peak(1_000L) { it.dance }
+        assertTrue("attack dance $attack", attack > 0.3f)
+        assertTrue("settled dance ${loud.dance}", loud.dance < attack)
     }
+
+    /** The highest [of] reads over the first 100 ms from [startMs], 10 ms apart. */
+    private fun peak(startMs: Long, of: (AudioLevels.Level) -> Float): Float =
+        (10L..100L step 10L).maxOf { of(AudioLevels.at(startMs + it)!!) }
 
     @Test fun highNotesCarryLittleBass() {
         tone(0L, 4_000.0, 0.8f, 1.0)
@@ -100,6 +111,8 @@ class AudioLevelsTest {
         tone(3_000L, 55.0, 0.9f, 0.1)
         val kick = AudioLevels.at(3_010L)!!
         assertTrue("hit ${kick.hit}", kick.hit > 0.35f)
+        val low = peak(3_000L) { it.low }
+        assertTrue("kick low $low", low > 0.35f)
     }
 
     @Test fun steadyLoudnessIsNotAHit() {
@@ -108,12 +121,51 @@ class AudioLevelsTest {
         assertTrue("hit ${later.hit}", later.hit < 0.2f)
     }
 
+    @Test fun aQuietClapStillDancesOverALoudPad() {
+        // A loud sustained pad, and twice a soft clap over it — a thirtieth
+        // of the pad's power, in a band the pad never touches. The old
+        // analysis heard only the pad; the clap must move the mids anyway.
+        val frames = rate * 2
+        AudioLevels.measure(0L, frames, 2, rate) { i ->
+            val t = (i / 2).toDouble() / rate
+            var s = 0.35 * sin(2 * PI * 200.0 * t) + 0.35 * sin(2 * PI * 400.0 * t)
+            for (hitAt in doubleArrayOf(1.0, 1.5)) {
+                val dt = t - hitAt
+                if (dt >= 0.0 && dt < 0.03) s += 0.15 * sin(2 * PI * 2_000.0 * t) * kotlin.math.exp(-dt / 0.008)
+            }
+            s.toFloat()
+        }
+        val before = AudioLevels.at(900L)!!
+        val clap = AudioLevels.at(1_010L)!!
+        assertTrue("mid ${before.mid} -> ${clap.mid}", clap.mid > before.mid + 0.15f)
+    }
+
+    @Test fun aQuietKickStillDancesUnderLoudHats() {
+        // The mirror image: a soft kick under a loud pad and hats must
+        // still move the lows, in proportion to its own strength.
+        val frames = rate * 2
+        AudioLevels.measure(0L, frames, 2, rate) { i ->
+            val t = (i / 2).toDouble() / rate
+            var s = 0.4 * sin(2 * PI * 300.0 * t) + 0.25 * sin(2 * PI * 6_000.0 * t)
+            for (hitAt in doubleArrayOf(1.0, 1.5)) {
+                val dt = t - hitAt
+                if (dt >= 0.0 && dt < 0.09) s += 0.2 * sin(2 * PI * 55.0 * t) * kotlin.math.exp(-dt / 0.03)
+            }
+            s.toFloat()
+        }
+        val before = AudioLevels.at(900L)!!
+        val kick = AudioLevels.at(1_010L)!!
+        assertTrue("low ${before.low} -> ${kick.low}", kick.low > before.low + 0.15f)
+    }
+
     @Test fun anotherSongMeasuredElsewherePoisonsNothing() {
         tone(0L, 60.0, 0.8f, 1.0)
+        val alone = AudioLevels.at(500L)!!
         // A second song decoded far ahead, at its own positions (a preload
         // racing through a download): the first song's reads are untouched.
         tone(60_000L, 4_000.0, 0.8f, 1.0)
         val heard = AudioLevels.at(500L)!!
-        assertTrue("bass ${heard.bass}", heard.bass > 0.3f)
+        assertEquals(alone, heard)
+        assertTrue("level ${heard.level}", heard.level > 0.4f)
     }
 }

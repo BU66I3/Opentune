@@ -53,7 +53,9 @@ internal val SETTINGS_CATEGORIES = listOf(
         listOf(
             "YouTube Music" to listOf("YouTube Music account", "Listen as", "Add another account", "Sign out"),
             "Connected services" to listOf("Spotify account", "Spotify", "Show on Discord", "Last.fm scrobbling", "ListenBrainz", "Music server", "Music Assistant", "Telegram"),
+            "Import data" to listOf("Amazon Music"),
             "Other devices" to listOf("Your devices", "Link a device"),
+            "Links" to listOf("Open YouTube Music links"),
         ),
     ),
     SettingsCategory(
@@ -72,7 +74,7 @@ internal val SETTINGS_CATEGORIES = listOf(
             "Between songs" to listOf("Automix", "Automix performance", "Automix length", "Tempo match", "Always mix", "Crossfade", "Keep albums gapless", "Fade on pause and skip", "Fade length", "Skip silence"),
             "Loading ahead" to listOf("Data saver", "Preload upcoming songs", "Preload whole lossless songs", "Boost preloading on Wi-Fi"),
             "Autoplay and suggestions" to listOf("Autoplay", "Recommendations", "Smart shuffle", "Songs, not music videos", "Don't repeat songs in current session"),
-            "Headphones and background" to listOf("Resume when headphones connect", "Pause at zero volume", "Background playback", "Stop music on close from recents"),
+            "Headphones and background" to listOf("Resume when headphones connect", "Resume after other apps", "Pause at zero volume", "Background playback", "Stop music on close from recents"),
             "Music videos" to listOf("Video mode", "Grow video while playing", "Video takes the screen", "Lyrics line stays", "Video quality on Wi-Fi", "Video quality on mobile data", "SponsorBlock", "SponsorBlock categories"),
             "What's this song?" to listOf("Listen over other apps"),
         ),
@@ -90,7 +92,7 @@ internal val SETTINGS_CATEGORIES = listOf(
     SettingsCategory(
         "look", "Appearance", "Theme, colour, page layout, glass, language and icon", AppIcons.Palette,
         listOf(
-            "Theme" to listOf("Theme", "Pure black", "Fonts & readability"),
+            "Theme" to listOf("Theme", "Material look", "Pure black", "Fonts & readability"),
             "Colour" to listOf("Color from artwork", "Material You", "Accent color", "Palette style", "Mini player takes the cover's colour"),
             "Pages" to listOf(
                 "Page layout", "Page buttons", "Full-screen playlist covers", "Playlist page background", "Liked Music cover",
@@ -196,6 +198,7 @@ internal val SECTION_HOME = mapOf(
     "Discord" to "account",
     "ListenBrainz (optional)" to "account",
     "Import" to "library",
+    "Import data" to "account",
     "Miscellaneous" to "player",
     "Advanced" to "about",
 )

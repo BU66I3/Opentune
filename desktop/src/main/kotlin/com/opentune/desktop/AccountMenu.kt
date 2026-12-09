@@ -31,7 +31,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
+import com.opentune.ui.theme.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -294,4 +294,6 @@ private fun ChromeMenuRow(
  */
 internal object ChromeSettingsJump {
     val accounts = kotlinx.coroutines.flow.MutableStateFlow(false)
+    /** Asked for from the update banner: the About pane, where updates are. */
+    val about = kotlinx.coroutines.flow.MutableStateFlow(false)
 }

@@ -78,6 +78,13 @@ object Connect {
      */
     val sendPicks: StateFlow<Boolean> = _sendPicks.asStateFlow()
 
+    private val _syncPlays = MutableStateFlow(true)
+    /**
+     * The person's devices share their plays (see [PlayMail]), sealed with the group's key, so
+     * Replay and Wrapped count the listening on each of them. On unless turned off in Your devices.
+     */
+    val syncPlays: StateFlow<Boolean> = _syncPlays.asStateFlow()
+
     private val _keepInBackground = MutableStateFlow(false)
     /**
      * While music plays here with the app closed, Connect keeps going, so the person's other
@@ -126,6 +133,7 @@ object Connect {
         _name.value = p.getString("name", null) ?: defaultName(context)
         _sendPicks.value = p.getBoolean("send_picks", false)
         _keepInBackground.value = p.getBoolean("keep_in_background", false)
+        _syncPlays.value = p.getBoolean("sync_plays", true)
         rememberWatches()
     }
 
@@ -204,6 +212,13 @@ object Connect {
     fun setEnabled(on: Boolean) {
         _enabled.value = on
         prefs?.edit { putBoolean("enabled", on) }
+        restart()
+    }
+
+    fun setSyncPlays(on: Boolean) {
+        if (_syncPlays.value == on) return
+        _syncPlays.value = on
+        prefs?.edit { putBoolean("sync_plays", on) }
         restart()
     }
 
@@ -298,6 +313,8 @@ object Connect {
     }
 
     private const val MAX_FORMER = 3
+    /** How often a held remote key repeats through Connect. */
+    private const val HELD_EVERY_MS = 150L
 
     private fun formerSecrets(): List<String> = prefs?.getString("former", null)?.split(',')?.filter { it.isNotBlank() }.orEmpty()
 
@@ -420,6 +437,48 @@ object Connect {
     /** How the music sounds here, in the player's words ("Lossless · 16-bit/44.1 kHz"); set by the app. */
     @Volatile var qualityLabel: () -> String? = { null }
 
+    // ---- Remote control through Connect ------------------------------------------------------
+
+    /**
+     * On a TV, where remote-control keys and text sent through Connect go (its own remote's
+     * input). Called on the main thread. Null elsewhere, and those are then refused.
+     */
+    @Volatile var remoteInput: ((com.opentune.data.remote.RemoteMessage) -> Unit)? = null
+
+    private fun takeRemote(action: String, word: String): Boolean {
+        val input = remoteInput ?: return false
+        val message = when (action) {
+            ConnectSession.REMOTE_KEY -> {
+                val key = runCatching { com.opentune.data.remote.RemoteKey.valueOf(word.removeSuffix(":r")) }.getOrNull() ?: return false
+                com.opentune.data.remote.RemoteMessage.Key(key, repeat = word.endsWith(":r"))
+            }
+            ConnectSession.REMOTE_TEXT -> com.opentune.data.remote.RemoteMessage.Text(word.take(ConnectSession.REMOTE_TEXT_MAX))
+            else -> return false
+        }
+        input(message)
+        return true
+    }
+
+    private var lastHeld = 0L
+
+    /**
+     * A remote-control key for the TV [deviceId], through Connect: from anywhere, a moment slower
+     * than the remote on the same Wi-Fi. A held key's repeats go a few times a second at most,
+     * which relays take without dropping any.
+     */
+    fun sendRemoteKey(deviceId: String, key: com.opentune.data.remote.RemoteKey, repeat: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (repeat && now - lastHeld < HELD_EVERY_MS) return
+        if (repeat) lastHeld = now
+        session?.remoteTo(deviceId, ConnectSession.REMOTE_KEY, key.name + if (repeat) ":r" else "")
+    }
+
+    /** Text typed on this phone for the TV [deviceId]'s search box, through Connect. */
+    fun sendRemoteText(deviceId: String, text: String) {
+        val t = text.take(ConnectSession.REMOTE_TEXT_MAX).ifEmpty { return }
+        session?.remoteTo(deviceId, ConnectSession.REMOTE_TEXT, t)
+    }
+
     /** Moves playback to [deviceId]; this device's own id brings it here. */
     fun transferTo(deviceId: String) = session?.transferTo(deviceId)
 
@@ -443,22 +502,31 @@ object Connect {
         starting = main.launch {
             // The keys are made off the main thread: the first one builds an elliptic-curve table,
             // seconds on a watch, and the app stood still meanwhile (the menu froze as it opened).
+            // A watch keeps no history of its own to count.
+            val sharing = _syncPlays.value && form != "watch"
             val (mail, pool, made) = withContext(Dispatchers.Default) {
-                // The watches' mailbox rides on the same relay connections, under a filter of its own.
+                // The watches' mailbox rides on the same relay connections, under a filter of its own,
+                // as do the plays the devices share.
                 val mail = WatchMail(group.secret)
-                val pool = RelayPool(Together.RELAYS, listOf(filter, mail.filter()))
+                val plays = if (sharing) PlayMail(group.secret) else null
+                playMail = plays
+                val pool = RelayPool(Together.RELAYS, listOfNotNull(filter, mail.filter(), plays?.filter()))
                 val made = ConnectSession(
                     group, myId, name, form, ConnectionConnectPlayer { connection ?: player }, pool, view,
                     { template, name -> _notices.tryEmit(Tr.f(template, name)) }, main,
                     moved = { secret -> ConnectGroup.parse(secret)?.let { main.launch { join(it, bring = false) } } },
                     former = former,
                     took = carried,
+                    remoteInput = ::takeRemote,
                 )
                 Triple(mail, pool, made)
             }
             val box = WatchMailbox(mail, myId, isWatch = form == "watch", pool, mailStore(), mailScope(), takeRequests)
             mailbox = box
             box.start()
+            playMail?.let { plays ->
+                playsSync = PlaysSync(plays, myId, pool, PrefsPlaysStore(prefs ?: error("Connect not initialised")), mailJobs ?: mailScope()).also { it.start() }
+            }
             main.launch { box.waiting.collect { _waiting.value = it } }.also { waitingJob = it }
             session = made.also { it.start() }
         }
@@ -475,6 +543,8 @@ object Connect {
     // ---- Send to watch ---------------------------------------------------------------------
 
     private var mailbox: WatchMailbox? = null
+    @Volatile private var playMail: PlayMail? = null
+    private var playsSync: PlaysSync? = null
     private var waitingJob: Job? = null
     private var mailJobs: CoroutineScope? = null
     private fun mailScope(): CoroutineScope {
@@ -544,6 +614,9 @@ object Connect {
         session?.let { took = it.tookAt }
         mailbox?.stop()
         mailbox = null
+        playsSync?.stop()
+        playsSync = null
+        playMail = null
         waitingJob?.cancel()
         waitingJob = null
         session?.stop()

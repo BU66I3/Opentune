@@ -28,6 +28,7 @@ val sharedFromCore = listOf(
     "com/opentune/data/innertube/Innertube.kt",
     "com/opentune/data/innertube/InnertubeParser.kt",
     "com/opentune/data/innertube/PlayerClient.kt",
+    "com/opentune/data/innertube/SupportedLocales.kt",
     "com/opentune/data/podcasts/PodcastParser.kt",
     "com/opentune/data/podcasts/PodcastModels.kt",
     "com/opentune/data/Http.kt",
@@ -46,6 +47,8 @@ val sharedFromCore = listOf(
     "com/opentune/data/history/SpeedDial.kt",
     "com/opentune/data/history/ListenedCollections.kt",
     "com/opentune/data/library/Hidden.kt",
+    // The one reading of a song's and an act's name, which a play's key is built from.
+    "com/opentune/data/library/SongNames.kt",
     "com/opentune/data/SavedFile.kt",
     // Artist pages: Apple Music's header photo and the artist's signature.
     "com/opentune/data/covers/AppleArtistArt.kt",
@@ -86,6 +89,10 @@ val sharedFromCore = listOf(
     "com/opentune/data/together/Messages.kt",
     "com/opentune/data/together/RoomSession.kt",
     "com/opentune/data/together/VoiceFrames.kt",
+    // Connect: encrypted device-to-device control and playback handoff over Nostr relays.
+    "com/opentune/data/connect/ConnectGroup.kt",
+    "com/opentune/data/connect/ConnectMessages.kt",
+    "com/opentune/data/connect/ConnectSession.kt",
     "com/opentune/data/radio/Radio.kt",
     // A song's comments from YouTube, read as the phone reads them.
     "com/opentune/data/comments/SongComments.kt",
@@ -230,6 +237,18 @@ sourceSets {
     }
 }
 
+tasks.named<ProcessResources>("processResources") {
+    from(rootProject.file("core/src/main/assets")) {
+        include("i18n/*.json")
+    }
+    // The public key update checksum lists are signed with (docs/desktop-updates.md), when the
+    // repository has it. Without it the app builds the same and only points to the release page.
+    from(rootProject.file("keys")) {
+        include("desktop-update-ed25519.pem")
+        into("update")
+    }
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
@@ -345,6 +364,8 @@ tasks.test {
     systemProperty("opentune.vault", "memory")
     // miniaudio's silent backend: the tests never open this computer's sound card.
     systemProperty("opentune.audio", "null")
+    // What's learned from listens stays in memory: the tests never change this computer's taste model.
+    systemProperty("opentune.learn", "memory")
     System.getProperty("opentune.video")?.let { systemProperty("opentune.video", it) }
     // Pictures of the window, drawn offscreen: -Dopentune.shots=/some/folder
     System.getProperty("opentune.shots")?.let { systemProperty("opentune.shots", it) }
@@ -361,11 +382,14 @@ compose.desktop {
             // What each system's own installer tools make; the AppImage and the portable zip are wrapped
             // around createDistributable's app image by CI (see packaging/appimage.sh).
             targetFormats(TargetFormat.Msi, TargetFormat.Exe, TargetFormat.Dmg, TargetFormat.Deb, TargetFormat.Rpm)
-            packageName = "OpenTune"
+            // The name people see: Start menu, Applications, the Linux menu. Called NepTune Classic so it
+            // doesn't clash with the Electron app (web/desktop), which is plain NepTune. The ids below stay
+            // OpenTune's, so installs over an OpenTune one upgrade it and keep its settings.
+            packageName = "NepTune Classic"
             // Installers need MAJOR.MINOR.BUILD with MAJOR above 0; the app's own version shows inside.
             packageVersion = "1.0.$appVersionCode"
             description = "A music player for YouTube Music"
-            vendor = "OpenTune"
+            vendor = "NepTune"
             // What jlink's scan suggests, plus scripting for Rhino, java.sql for the library, EC ciphers for HTTPS,
             // and jdk.security.auth, which D-Bus's sign-in (MPRIS on Linux) reads the user's id with.
             modules("java.instrument", "java.management", "java.net.http", "java.scripting", "java.sql", "jdk.crypto.ec", "jdk.dynalink", "jdk.httpserver", "jdk.jfr", "jdk.security.auth", "jdk.unsupported")
@@ -389,11 +413,13 @@ compose.desktop {
             }
             windows {
                 iconFile.set(project.file("packaging/icons/AppIcon.ico"))
-                menuGroup = "OpenTune"
+                menuGroup = "NepTune"
                 upgradeUuid = "6c1f6c2e-5a3b-4d34-9a51-0e9c1d8f2a71"
             }
             linux {
                 iconFile.set(project.file("packaging/icons/AppIcon.png"))
+                // The deb and rpm keep the old package name, so they upgrade an OpenTune install in place.
+                packageName = "opentune"
                 debMaintainer = "78946189+justshivv@users.noreply.github.com"
                 rpmLicenseType = "GPL-3.0"
             }

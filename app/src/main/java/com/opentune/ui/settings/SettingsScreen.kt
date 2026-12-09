@@ -1,5 +1,7 @@
 package com.opentune.ui.settings
 
+import com.opentune.ui.theme.AppShapes
+
 import android.content.Context
 import com.opentune.ui.components.launchSafely
 import android.content.Intent
@@ -169,10 +171,14 @@ fun SettingsScreen(
     val motion by AppSettings.ui.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
     var openKey by rememberSaveable { mutableStateOf(startPage) }
+    // Amazon Music's instructions, over the account page rather than in its animated content.
+    var amazonImportHelp by rememberSaveable { mutableStateOf(false) }
+    // The songs an import couldn't find, for matching by hand.
+    var amazonMatches by rememberSaveable { mutableStateOf(false) }
     val signedIn by AccountStore.signedIn.collectAsState()
     val account by AccountStore.account.collectAsState()
     val updatePending = com.opentune.ui.components.updatePending()
-    val sections = settingsSections(onOpenEqualizer, onOpenReplay, onOpenWrapped, onSignIn, onOpenDownloads, onOpenSpotify, onOpenDevices, onOpenDiscord, onOpenConnect, onOpenTelegram)
+    val sections = settingsSections(onOpenEqualizer, onOpenReplay, onOpenWrapped, onSignIn, onOpenDownloads, onOpenSpotify, onOpenDevices, onOpenDiscord, onOpenConnect, onOpenTelegram, onOpenAmazonImport = { amazonImportHelp = true })
     val placed = remember(sections) { place(sections) }
     var sourcesOpen by rememberSaveable { mutableStateOf(false) }
     if (sourcesOpen) AudioAddonsSheet { sourcesOpen = false }
@@ -184,6 +190,18 @@ fun SettingsScreen(
     val mainList = androidx.compose.foundation.lazy.rememberLazyListState()
     // Which folded subsections have been opened with "See more".
     var unfolded by rememberSaveable { mutableStateOf(emptySet<String>()) }
+    if (amazonMatches) {
+        AmazonMusicMatchesScreen(contentPadding, onBack = { amazonMatches = false })
+        return
+    }
+    if (amazonImportHelp) {
+        AmazonMusicImportScreen(
+            contentPadding,
+            onBack = { amazonImportHelp = false },
+            onOpenMatches = { amazonMatches = true },
+        )
+        return
+    }
 
     androidx.compose.animation.AnimatedContent(
         open,
@@ -270,7 +288,7 @@ fun SettingsScreen(
                         placeholder = { Text(com.opentune.ui.theme.tr("Search settings")) },
                         leadingIcon = { Icon(ImageVector.vectorResource(AppIcons.Search), null) },
                         trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(ImageVector.vectorResource(AppIcons.Close), "Clear") } },
-                        shape = RoundedCornerShape(20.dp),
+                        shape = AppShapes.large,
                         colors = TextFieldDefaults.colors(
                             focusedIndicatorColor = Color.Transparent,
                             unfocusedIndicatorColor = Color.Transparent,
@@ -500,6 +518,7 @@ private fun settingsSections(
     onOpenDiscord: () -> Unit,
     onOpenConnect: () -> Unit,
     onOpenTelegram: () -> Unit,
+    onOpenAmazonImport: () -> Unit,
 ): List<Section> {
     // Read so a configuration pushed from the dashboard redraws the links below.
     com.opentune.data.config.RemoteConfig.state.collectAsState().value
@@ -1015,11 +1034,45 @@ private fun settingsSections(
                 Entry("Your devices", "connect devices watch wear computer web player remote control move music pair") {
                     NavRow("Your devices", onOpenConnect, summary = "See and control what plays on your computer and watch", leading = { ServiceMark(ServiceKind.Devices) })
                 },
+                Entry("Open YouTube Music links", "open links shared share music.youtube.com youtube music default app supported links verified browser handle") {
+                    // Only the listener can turn this on, in Android's own page; the row says where it stands
+                    // and reads it again on the way back from that page.
+                    var linksOn by remember { mutableStateOf(com.opentune.ui.LinkHandling.enabled(context)) }
+                    LifecycleResumeEffect(Unit) {
+                        linksOn = com.opentune.ui.LinkHandling.enabled(context)
+                        onPauseOrDispose { }
+                    }
+                    val open = { com.opentune.ui.LinkHandling.openSettings(context) }
+                    val icon = ImageVector.vectorResource(AppIcons.Link)
+                    when (val on = linksOn) {
+                        null -> NavRow("Open YouTube Music links", open, summary = "Android asks which app opens a link. Choose NepTune, then Always", icon = icon)
+                        else -> ToggleRow(
+                            "Open YouTube Music links", on, { _ -> open() },
+                            summary = if (on) "YouTube Music links open in NepTune" else "Turn on Open supported links, then add music.youtube.com",
+                            icon = icon,
+                        )
+                    }
+                },
                 if (signedIn) {
                     Entry("Sign out", "logout account") {
                         CentredAction(if (accounts.size > 1) "Sign out of this account" else "Sign out", danger = true) { confirmSignOut = true }
                     }
                 } else null,
+            ),
+        ),
+        Section(
+            "Import data",
+            listOf(
+                Entry("Amazon Music", "amazon music import history saved songs followed artists playlists metadata personal data backup zip") {
+                    ServiceRow(
+                        ServiceKind.AmazonMusic, "Amazon Music",
+                        connectedAs = null,
+                        detail = "Import Amazon Music metadata from Personal Data backup",
+                        onClick = onOpenAmazonImport,
+                        trailing = { ServicePill("Instructions", onOpenAmazonImport) },
+                        chevron = false,
+                    )
+                },
             ),
         ),
         Section(
@@ -1342,6 +1395,9 @@ private fun settingsSections(
                 Entry("Resume when headphones connect", "bluetooth headset wired auto play resume connect car") {
                     ToggleRow("Resume when headphones connect", pb.resumeOnConnect, { v -> AppSettings.updatePlayback { it.copy(resumeOnConnect = v) } }, summary = "Resumes playing when headphones or Bluetooth connect", icon = com.opentune.ui.player.PlayerIcons.Headphones)
                 },
+                Entry("Resume after other apps", "resume reels shorts instagram tiktok video interrupted focus auto play again") {
+                    ToggleRow("Resume after other apps", pb.resumeAfterOtherApps, { v -> AppSettings.updatePlayback { it.copy(resumeAfterOtherApps = v) } }, summary = "Plays again when a video or another app stops using the sound", icon = ImageVector.vectorResource(AppIcons.PlayArrow))
+                },
                 Entry("Pause at zero volume", "mute volume down silent") {
                     ToggleRow("Pause at zero volume", pb.pauseAtZeroVolume, { v -> AppSettings.updatePlayback { it.copy(pauseAtZeroVolume = v) } }, summary = "Pauses at zero volume and resumes when it rises", icon = ImageVector.vectorResource(AppIcons.VolumeOff))
                 },
@@ -1448,11 +1504,24 @@ private fun settingsSections(
                     NavRow("App language", { languageDialog = true }, icon = ImageVector.vectorResource(AppIcons.Language),
                         value = com.opentune.ui.theme.AppLanguages.selected(context).label)
                 },
-                Entry("App icon", "launcher icon design glass pearl midnight rose ocean") {
+                Entry("App icon", "launcher icon design glass pearl midnight rose sunset ocean aurora gold neon") {
                     NavRow("App icon", { appIconDialog = true }, summary = "Choose the NepTune icon on your home screen", icon = ImageVector.vectorResource(AppIcons.Palette))
                 },
                 Entry("Fonts & readability", "font typeface text weight bold thin ttf otf import custom") {
                     NavRow("Fonts & readability", { fontDialog = true }, summary = "Built-in fonts, text weight and your own font file", icon = ImageVector.vectorResource(AppIcons.TextFields), value = theme.font.label)
+                },
+                Entry("Material look", "material you material design expressive m3 flat google pixel android 16 rounded colourful colorful no glass no blur performance slow phone low end battery simple") {
+                    ToggleRow(
+                        "Material look",
+                        ui.materialLook,
+                        { v -> AppSettings.updateAll { com.opentune.data.settings.materialLookApplied(it, v) } },
+                        summary = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            "Material 3 Expressive: rounder shapes, springy motion and solid surfaces in your wallpaper's colours, with no glass or blur. Turning it off brings back your look"
+                        } else {
+                            "Material 3 Expressive: rounder shapes, springy motion and solid, colourful surfaces, with no glass or blur. Turning it off brings back your look"
+                        },
+                        icon = ImageVector.vectorResource(AppIcons.Palette),
+                    )
                 },
                 Entry("Pure black", "oled amoled") {
                     ToggleRow("Pure black", theme.pureBlack, { v -> AppSettings.updateTheme { it.copy(pureBlack = v) } }, summary = "Black backgrounds with neutral gray cards in dark theme", icon = ImageVector.vectorResource(AppIcons.Wallpaper))
@@ -1641,7 +1710,7 @@ private fun settingsSections(
                     ToggleRow("Seek bar waveform", ui.seekbarWaveform, { v -> AppSettings.updateUi { it.copy(seekbarWaveform = v) } },
                         summary = "Waves above the bar that dance with the beat",
                         icon = ImageVector.vectorResource(AppIcons.Equalizer), enabled = !appleStyle && !ui.wavySeekbar,
-                        disabledReason = if (appleStyle) "Not with the Apple Music inspired player, whose bar stays plain" else "Not with the wavy seek bar, which draws its own wave")
+                        disabledReason = if (appleStyle) "Not with the Apple Music inspired player, whose bar stays plain" else "Not with the wavy seek bar, which draws its own wave", beta = true)
                 },
                 Entry("Lyric preview while seeking", "scrub seek bar lyric line preview bubble drag") {
                     ToggleRow("Lyric preview while seeking", ui.lyricScrubPreview, { v -> AppSettings.updateUi { it.copy(lyricScrubPreview = v) } }, summary = "Shows the lyric at that point while you drag the seek bar", icon = ImageVector.vectorResource(AppIcons.Lyrics))
@@ -2503,100 +2572,3 @@ private fun CentredAction(label: String, danger: Boolean = false, onClick: () ->
     }
 }
 
-/**
- * Who you listen as: the Google accounts signed in on this phone, then the profiles the one in
- * use can listen as (its own and any Brand channel it owns, read from YouTube when opened; the
- * one chosen is remembered for the account). Tapping another account switches to it. Edit shows
- * a remove button on every account: another one goes at once, the one in use asks first, since
- * removing it signs it out.
- */
-@Composable
-private fun ListenAsSheet(onDismiss: () -> Unit, onAddAccount: () -> Unit, onSignOutActive: () -> Unit) {
-    val listeningAs by AccountStore.listeningAs.collectAsState()
-    val accounts by AccountStore.accounts.collectAsState()
-    val active = accounts.firstOrNull { it.active }
-    var editing by remember { mutableStateOf(false) }
-    // Read again whenever another account takes over.
-    val profiles by androidx.compose.runtime.produceState<List<com.opentune.data.model.AccountChannel>?>(null, active?.id) {
-        value = null
-        value = withContext(Dispatchers.IO) { AccountStore.profiles() }
-    }
-    // Signed out of the last account: nothing is left to listen as.
-    LaunchedEffect(accounts.isEmpty()) { if (accounts.isEmpty()) onDismiss() }
-    com.opentune.ui.components.FloatingCard(
-        onDismiss = onDismiss, title = "Listen as", expandable = true, fullFraction = 1f,
-        actions = {
-            androidx.compose.material3.TextButton(onClick = { editing = !editing }) {
-                Text(if (editing) "Done" else "Edit", style = MaterialTheme.typography.titleSmall)
-            }
-        },
-    ) {
-        Column(Modifier.padding(bottom = 12.dp)) {
-            SheetLabel(if (accounts.size == 1) "Account" else "Accounts")
-            accounts.forEach { acc ->
-                SettingRow(
-                    acc.name.ifBlank { com.opentune.i18n.Tr.t("Signed in") },
-                    summary = acc.email.ifBlank { null },
-                    leading = { Artwork(acc.thumbnailUrl, Modifier.size(40.dp), CircleShape) },
-                    trailing = when {
-                        editing -> ({
-                            androidx.compose.material3.IconButton(onClick = { if (acc.active) onSignOutActive() else AccountStore.remove(acc.id) }) {
-                                Icon(
-                                    ImageVector.vectorResource(AppIcons.RemoveCircleOutline),
-                                    com.opentune.i18n.Tr.f("Remove {0}", acc.name.ifBlank { acc.email }),
-                                    tint = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        })
-                        acc.active -> ({ Icon(ImageVector.vectorResource(AppIcons.Check), "In use", tint = MaterialTheme.colorScheme.primary) })
-                        else -> null
-                    },
-                    onClick = if (editing || acc.active) null else ({ AccountStore.switchTo(acc.id) }),
-                )
-            }
-            if (!editing) SettingRow(
-                "Add another account",
-                summary = "Sign in with another Google account",
-                icon = ImageVector.vectorResource(AppIcons.PersonAdd),
-                onClick = onAddAccount,
-            )
-            if (active != null) {
-                SheetLabel(com.opentune.i18n.Tr.f("Profiles on {0}", active.name.ifBlank { active.email }))
-                val list = profiles
-                when {
-                    list == null -> Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
-                        androidx.compose.material3.CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.5.dp)
-                    }
-                    list.isEmpty() -> Text(
-                        "YouTube didn't list any other profiles for this account.",
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
-                    )
-                    else -> list.forEach { p ->
-                        // The account's own profile is the one that isn't a delegated page.
-                        val own = p.pageId == null
-                        val chosen = if (listeningAs == null) own else p.name == listeningAs
-                        SettingRow(
-                            p.name,
-                            summary = p.subtitle.ifBlank { if (own) "Personal" else "Brand" },
-                            leading = { Artwork(p.thumbnailUrl, Modifier.size(40.dp), CircleShape) },
-                            trailing = if (chosen) ({ Icon(ImageVector.vectorResource(AppIcons.Check), "In use", tint = MaterialTheme.colorScheme.primary) }) else null,
-                            onClick = if (editing) null else ({ if (!chosen) AccountStore.listenAs(p, own); onDismiss() }),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-/** A small heading over a group of rows in a sheet. */
-@Composable
-private fun SheetLabel(text: String) {
-    Text(
-        text,
-        style = MaterialTheme.typography.labelLarge,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 4.dp),
-    )
-}
