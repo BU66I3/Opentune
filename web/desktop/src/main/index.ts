@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { chmod, copyFile, rename, rm } from 'node:fs/promises';
+import { release, type as osType } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   app,
@@ -20,12 +21,18 @@ import { isBridgeRequest, errorResponse, type BridgeEvent } from '@opentune/shar
 import { DesktopBridge } from './bridge.ts';
 import { DiscordPresence } from './discord.ts';
 import { NO_GRANTS, type GrantState } from './grants.ts';
+import { iconPath } from './icons.ts';
 import { installNetRules } from './netRules.ts';
 import { APP_ORIGIN, SCHEME, serve } from './serve.ts';
 import { buildKeys, LastFm, NO_LASTFM, type LastFmFile } from './lastfm.ts';
 import { chromeAgent, useSystemProxy } from './proxy.ts';
 import { SpotifySession } from './spotify.ts';
 import { JsonStore } from './store.ts';
+import { linuxPasswordStore } from './keyring.ts';
+import { TdlTelegramClient } from '@opentune/shared/telegram/client';
+import { tdlibHost, tdlibProblem } from './telegram/native.ts';
+import { STREAM_SCHEME } from './telegram/stream.ts';
+import { Telegram } from './telegram/telegram.ts';
 import { builtInKey, Updater, type InstallKind } from './updates.ts';
 import { Vault } from './vault.ts';
 import { YouTubeSession } from './youtube.ts';
@@ -39,13 +46,21 @@ import { YouTubeSession } from './youtube.ts';
 
 protocol.registerSchemesAsPrivileged([
   { scheme: SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, codeCache: true } },
+  // Telegram songs and covers (telegram/stream.ts): streamed, so seeking sends Range requests.
+  { scheme: STREAM_SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
 ]);
 
 app.setName('NepTune');
 
+// Before the app is ready, or Chromium has already chosen (see keyring.ts).
+if (process.platform === 'linux') {
+  const store = linuxPasswordStore(process.env, process.argv);
+  if (store) app.commandLine.appendSwitch('password-store', store);
+}
+
 const RENDERER = join(__dirname, '..', 'renderer');
 const PRELOAD = join(__dirname, '..', 'preload', 'index.cjs');
-const ICON = join(__dirname, '..', '..', 'build', 'icon.png');
+const ICON = iconPath(__dirname, 'window');
 
 if (!app.requestSingleInstanceLock()) {
   app.quit();
@@ -114,6 +129,31 @@ if (!app.requestSingleInstanceLock()) {
     void lastfm.flush();
     const spotify = new SpotifySession(vault, join(data, 'spotify.json'), session.getUserAgent(), (data) => broadcast({ event: 'spotify.authState', data }));
 
+    // Telegram: TDLib's database and files, the library and the covers under userData/telegram;
+    // the API keys and the database key in the vault, sealed by the system's keyring.
+    const tdlibMissing = tdlibProblem();
+    const telegram = new Telegram({
+      root: join(data, 'telegram'),
+      safe: { get: (name) => vault.get(name), set: (name, value) => vault.set(name, value), mode: () => vault.state.mode },
+      create: tdlibMissing
+        ? null
+        : () => {
+            const transport = tdlibHost.create();
+            return { client: new TdlTelegramClient(transport), closed: transport.closed };
+          },
+      unavailableReason: tdlibMissing ?? undefined,
+      device: {
+        model: process.platform === 'darwin' ? 'Mac' : process.platform === 'win32' ? 'Windows PC' : 'Linux PC',
+        system: `${osType()} ${release()}`,
+        appVersion: `NepTune ${app.getVersion()}`,
+        language: app.getLocale().split('-')[0] || 'en',
+      },
+      origin: APP_ORIGIN,
+      broadcast: (data) => broadcast({ event: 'telegram.state', data }),
+    });
+    session.protocol.handle(STREAM_SCHEME, (request) => telegram.handle(request));
+    telegram.start();
+
     const updater = new Updater({
       version: app.getVersion(),
       host: { platform: process.platform, arch: process.arch, appImage: process.env.APPIMAGE, execPath: process.execPath },
@@ -137,6 +177,7 @@ if (!app.requestSingleInstanceLock()) {
       spotify,
       lastfm,
       updater,
+      telegram,
       spotifySignIn: () => spotify.signIn(window),
       broadcast,
       async askHosts(origins) {
@@ -172,6 +213,7 @@ if (!app.requestSingleInstanceLock()) {
       quitting = true;
       updater.stop();
       void discord.shutdown();
+      void telegram.shutdown();
     });
   }
 
@@ -325,7 +367,10 @@ if (!app.requestSingleInstanceLock()) {
 
   function createTray(): Tray | null {
     try {
-      const icon = nativeImage.createFromPath(ICON).resize({ width: 18, height: 18 });
+      const image = nativeImage.createFromPath(iconPath(__dirname, 'tray'));
+      if (image.isEmpty()) console.warn('Tray icon not found');
+      // Windows picks the .ico's own size for the tray; a PNG is shrunk to tray size.
+      const icon = process.platform === 'win32' ? image : image.resize({ width: 18, height: 18 });
       const t = new Tray(icon);
       t.setToolTip('NepTune');
       const command = (name: 'play-pause' | 'next' | 'previous') => () => window?.webContents.send('desktop:command', name);

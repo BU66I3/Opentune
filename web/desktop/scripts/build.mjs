@@ -8,7 +8,7 @@
  * `--no-app` skips the web player (for working on the main process alone).
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,10 @@ const withApp = !process.argv.includes('--no-app');
 const updateKeyFile = resolve(web, '..', 'keys', 'desktop-update-ed25519.pem');
 const updateKey = existsSync(updateKeyFile) ? readFileSync(updateKeyFile, 'utf8').trim() : '';
 
-const external = ['electron', ...builtinModules, ...builtinModules.map((m) => `node:${m}`)];
+// Telegram's native client stays out of the bundle: tdl loads its addon and prebuilt-tdlib
+// finds libtdjson relative to their own folders in node_modules (shipped unpacked, see
+// package.json build.asarUnpack).
+const external = ['electron', 'tdl', 'prebuilt-tdlib', ...builtinModules, ...builtinModules.map((m) => `node:${m}`)];
 
 async function bundle(entry, outDir) {
   rmSync(resolve(root, outDir), { recursive: true, force: true });
@@ -58,6 +61,11 @@ async function bundle(entry, outDir) {
 
 await bundle('src/main/index.ts', 'dist/main');
 await bundle('src/preload/index.ts', 'dist/preload');
+
+// The window's and the tray's icons, into dist/ so they're packed with the app (package.json
+// build.files); build/ is only electron-builder's resources folder. See src/main/icons.ts.
+mkdirSync(resolve(root, 'dist/icons'), { recursive: true });
+for (const file of ['icon.png', 'icon.ico']) copyFileSync(resolve(root, 'build', file), resolve(root, 'dist/icons', file));
 
 if (withApp) {
   rmSync(resolve(root, 'dist/renderer'), { recursive: true, force: true });
