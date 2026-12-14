@@ -314,6 +314,42 @@ class MusicAssistantTest {
         assertEquals(RemoteState.GONE, kitchen.status.value.state)
     }
 
+    /** The server out of reach for a while (the phone left home): the cast ends. Back in time, it goes on. */
+    @Test fun aServerOutOfReachEndsTheCast() {
+        val ma = FakeMa(queues = playing())
+        val kitchen = kitchen(ma).also { it.unreachableMs = 300 }
+        ma.flow.tryEmit(MaEvent(MaClient.DISCONNECTED, null, null))
+        Thread.sleep(100)
+        ma.flow.tryEmit(MaEvent(MaClient.CONNECTED, null, null))
+        Thread.sleep(600)
+        assertEquals(RemoteState.PLAYING, kitchen.status.value.state)
+        ma.flow.tryEmit(MaEvent(MaClient.DISCONNECTED, null, null))
+        waitUntil { kitchen.status.value.state == RemoteState.GONE }
+        assertEquals(RemoteState.GONE, kitchen.status.value.state)
+        // Nothing to stop on a server that can't be reached.
+        kitchen.close()
+        waitUntil { ma.released == 1 }
+        assertTrue(ma.sent("player_queues/stop").isEmpty())
+    }
+
+    /** A reply with something in it that isn't what was asked for is read past, not taken as a reason to stop. */
+    @Test fun aMalformedReplyIsReadPast() {
+        val queues = playing().trim().removePrefix("[").removeSuffix("]")
+        val ma = FakeMa(
+            queues = """[1, null, "queue", [], $queues]""",
+            players = """[null, 7, {"player_id":"media_player.kitchen","volume_level":35}]""",
+        )
+        val kitchen = kitchen(ma)
+        assertEquals(RemoteState.PLAYING, kitchen.status.value.state)
+        assertEquals(0.35f, kitchen.status.value.volume!!, 0.001f)
+        // Read again on every reconnect: still read past, and events after it still followed.
+        ma.flow.tryEmit(MaEvent(MaClient.CONNECTED, null, null))
+        ma.replay("""{"event":"queue_updated","object_id":"media_player.kitchen","data":"not an object"}""")
+        ma.replay("""{"event":"player_removed","object_id":"media_player.kitchen"}""")
+        waitUntil { kitchen.status.value.state == RemoteState.GONE }
+        assertEquals(RemoteState.GONE, kitchen.status.value.state)
+    }
+
     /** One song MA's YouTube Music can't get fails the batch it's in: only that one comes through the phone. */
     @Test fun aBadSongInABatchComesThroughThePhoneAlone() {
         val ma = FakeMa()
@@ -761,12 +797,13 @@ class MusicAssistantTest {
             "switched off" to """{"event":"player_updated","object_id":"media_player.kitchen","data":{"player_id":"media_player.kitchen","available":false}}""",
             "taken out" to """{"event":"player_removed","object_id":"media_player.kitchen"}""",
             "refused" to """{"event":"${MaClient.REFUSED}"}""",
+            "out of reach" to """{"event":"${MaClient.DISCONNECTED}"}""",
         )
         ways.forEach { (way, event) ->
             withService { session ->
                 val phone = session.player
                 val ma = FakeMa(queues = paused(), items = ITEMS_WITHOUT_ART)
-                castTo(kitchen(ma))
+                castTo(kitchen(ma).also { it.unreachableMs = 200 })
                 waitUntil { session.player is MusicAssistantPlayer }
                 // Moved on while the speaker had it: the phone goes to the same song and place.
                 session.player.seekTo(2, 30_000)
@@ -780,6 +817,7 @@ class MusicAssistantTest {
                 assertFalse(way, phone.playWhenReady)
                 waitUntil { ma.released == 1 }
                 assertEquals(way, 1, ma.released)
+                assertTrue(way, ma.sent("player_queues/stop").isEmpty())
             }
         }
     }

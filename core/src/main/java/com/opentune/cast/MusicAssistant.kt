@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,7 +87,9 @@ data class MaServerInfo(val serverId: String, val version: String, val schema: I
 }
 
 /**
- * One Music Assistant server, over its WebSocket API at `ws://<host>:8095/ws`.
+ * One Music Assistant server, over its WebSocket API at `ws://<host>:8095/ws` on the home
+ * network, or `wss://` anywhere ([secureEnough]): the token isn't sent over plain `ws://` to
+ * a server that may be across the internet.
  * The server speaks first with its [MaServerInfo]; from schema 28 on (MA 2.7)
  * nothing else is answered until an `auth` command with a token has been
  * accepted. Replies come back with the `message_id` they answer; a long list
@@ -101,7 +104,7 @@ class MaClient(
     private val token: () -> String?,
     private val http: OkHttpClient = localClient,
 ) : MaApi {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> Log.w(TAG, "$url: ${e.message}") })
     private val ids = AtomicInteger(1)
     private val waiting = ConcurrentHashMap<String, CompletableDeferred<Any?>>()
     private val pieces = ConcurrentHashMap<String, JSONArray>()
@@ -132,7 +135,8 @@ class MaClient(
     override val localAddress: InetAddress? by lazy {
         runCatching {
             val uri = URI(url)
-            DatagramSocket().use { it.connect(InetAddress.getByName(uri.host), if (uri.port > 0) uri.port else PORT); it.localAddress }
+            val port = if (uri.port > 0) uri.port else if (uri.scheme == "wss") 443 else PORT
+            DatagramSocket().use { it.connect(InetAddress.getByName(uri.host), port); it.localAddress }
         }.getOrNull()
     }
 
@@ -183,6 +187,13 @@ class MaClient(
     /** Opens the connection (signing in) if it isn't, and returns what the server said. */
     suspend fun connect(): MaServerInfo = opening.withLock {
         refusal?.let { if (it.code == UNSUPPORTED || refusedToken == token()?.trim()) throw it }
+        if (!secureEnough(url)) {
+            // Not even opened: the token would follow over plain ws://, maybe across the internet.
+            val e = MaException(UNSUPPORTED, com.opentune.i18n.Tr.t("A server outside your home network needs a wss:// or https:// address"))
+            refusal = e
+            _problem.value = e.message
+            throw e
+        }
         ready?.takeIf { it.isCompleted && !it.isCancelled && socket != null }?.let { return@withLock it.await() }
         val handshake = CompletableDeferred<MaServerInfo>()
         ready = handshake
@@ -375,9 +386,13 @@ class MaClient(
         private const val FIRST_RETRY_MS = 1_000L
         private const val MAX_RETRY_MS = 30_000L
 
-        /** Straight to the server, never through a proxy: it's on the home network. */
-        private val localClient: OkHttpClient by lazy {
-            Http.client.newBuilder().proxy(java.net.Proxy.NO_PROXY).pingInterval(30, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build()
+        /**
+         * Straight to the server, never through a proxy. Redirects aren't followed: one on the
+         * WebSocket upgrade would take the `auth` message, and the token in it, to another host.
+         */
+        internal val localClient: OkHttpClient by lazy {
+            Http.client.newBuilder().proxy(java.net.Proxy.NO_PROXY).followRedirects(false).followSslRedirects(false)
+                .pingInterval(30, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS).build()
         }
 
         private val clients = ConcurrentHashMap<String, MaClient>()
@@ -397,13 +412,18 @@ class MaClient(
         /** [wsUrl], or null for an address that can't be one. */
         fun wsUrlOrNull(address: String): String? = runCatching { wsUrl(address) }.getOrNull()
 
-        /** `ws://host:8095/ws` from what someone typed or the server announced: a host, host:port or an http(s) address. */
+        /**
+         * The WebSocket address from what someone typed or the server announced: a host, host:port
+         * or an http(s) or ws(s) address. A bare host is `ws://host:8095/ws` on the home network
+         * and `wss://host/ws` anywhere else.
+         */
         fun wsUrl(address: String): String {
             val a = address.trim()
             val rest = a.substringAfter("://").trimEnd('/')
             // In any case: a phone's keyboard starts a line with a capital.
             val uri = when (a.substringBefore("://", "").lowercase()) {
-                "", "ws", "http" -> URI("ws://$rest")
+                "" -> URI("ws://$rest").let { bare -> if (bare.host != null && !onHomeNetwork(bare.host)) URI("wss://$rest") else bare }
+                "ws", "http" -> URI("ws://$rest")
                 "wss", "https" -> URI("wss://$rest")
                 else -> throw IllegalArgumentException("Not a server's address")
             }
@@ -412,6 +432,45 @@ class MaClient(
             val path = uri.path.orEmpty().removeSuffix("/ws").trimEnd('/')
             return "${uri.scheme}://$host$port$path/ws"
         }
+
+        /** Whether [url] (as [wsUrl] writes it) sends the token unencrypted: plain `ws://`. */
+        fun cleartext(url: String): Boolean = url.startsWith("ws://")
+
+        /** Whether the token may go to [url]: over `wss://` anywhere, over plain `ws://` only on the home network. */
+        fun secureEnough(url: String): Boolean =
+            !cleartext(url) || runCatching { URI(url).host }.getOrNull()?.let(::onHomeNetwork) == true
+
+        /**
+         * Whether [host] can only be on the home network: a private, link-local or loopback
+         * address, or a name that can't be looked up on the internet (`localhost`, one without a
+         * dot, or one under `.local`, `.home.arpa`, `.internal` or `.lan`). Read as written:
+         * nothing is looked up.
+         */
+        internal fun onHomeNetwork(host: String): Boolean {
+            val h = host.lowercase().trimEnd('.')
+            if (h.startsWith("[")) {
+                // URI checked it's an IPv6 address, so reading it looks nothing up.
+                val ip = runCatching { InetAddress.getByName(h.removePrefix("[").removeSuffix("]")) }.getOrNull() ?: return false
+                val unique = (ip.address.firstOrNull()?.toInt()?.and(0xfe)) == 0xfc
+                return ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress || unique
+            }
+            val parts = h.split('.')
+            // Every part a number: an address. Only a plain dotted quad is read here. Any other way
+            // of writing one (134744072, 0x8080808, 010.0.0.1) a lookup may read as another address
+            // than it seems, so it isn't taken as the home network.
+            if (parts.all { NUMBER.matches(it) }) {
+                if (parts.size != 4 || parts.any { it.length > 3 || it.length > 1 && it[0] == '0' || !it.all(Char::isDigit) }) return false
+                val b = parts.map { it.toInt() }
+                if (b.any { it > 255 }) return false
+                return b[0] == 10 || b[0] == 127 || b[0] == 172 && b[1] in 16..31 || b[0] == 192 && b[1] == 168 || b[0] == 169 && b[1] == 254
+            }
+            if (h.isEmpty()) return false
+            return h == "localhost" || '.' !in h || HOME_SUFFIXES.any { h.endsWith(it) }
+        }
+
+        private val HOME_SUFFIXES = listOf(".local", ".home.arpa", ".internal", ".lan")
+        /** One part of an address written as numbers: decimal, octal or hex. */
+        private val NUMBER = Regex("0x[0-9a-f]*|[0-9]+")
     }
 }
 
@@ -465,7 +524,8 @@ class MusicAssistant(
     private val playerId: String,
     private val client: MaApi,
 ) : Receiver {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // What MA sends is read as it comes: a reply nobody foresaw ends the work it was for, not the app.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e -> Log.w(TAG, "$name: ${e.message}") })
     private val _status = MutableStateFlow(RemoteStatus())
     override val status: StateFlow<RemoteStatus> = _status
     private val _queue = MutableStateFlow(MaQueue())
@@ -497,18 +557,22 @@ class MusicAssistant(
     /** Starts following the player's queue. */
     suspend fun attach() = withContext(Dispatchers.IO) {
         // Subscribed before going on, so nothing MA says from here on is missed.
-        listening = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { client.events.collect(::onEvent) }
+        listening = scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            // One event that can't be read is passed over; the ones after it are still followed.
+            client.events.collect { e -> runCatching { onEvent(e) }.onFailure { Log.w(TAG, "couldn't read ${e.event} from $name: ${it.message}") } }
+        }
         refresh()
     }
 
     /** Reads the queue, its songs and the player as they are now. */
     private suspend fun refresh() {
+        // Anything in the lists that isn't an object is passed over.
         runCatching { client.call("player_queues/all") as? JSONArray }.getOrNull()
-            ?.let { all -> (0 until all.length()).map { all.getJSONObject(it) }.firstOrNull { it.optString("queue_id") == queueId } }
+            ?.let { all -> (0 until all.length()).mapNotNull { all.optJSONObject(it) }.firstOrNull { it.optString("queue_id") == queueId } }
             ?.let(::onQueue)
         loadItems()
         runCatching { client.call("players/all") as? JSONArray }.getOrNull()
-            ?.let { all -> (0 until all.length()).map { all.getJSONObject(it) }.firstOrNull { it.optString("player_id") == playerId } }
+            ?.let { all -> (0 until all.length()).mapNotNull { all.optJSONObject(it) }.firstOrNull { it.optString("player_id") == playerId } }
             ?.let(::onPlayer)
     }
 
@@ -853,8 +917,11 @@ class MusicAssistant(
         closed = true
         listening?.cancel()
         seeking?.cancel()
+        unreachable?.cancel()
+        // One gone (out of reach, removed, its token refused) has nothing to stop.
+        val reachable = _status.value.state != RemoteState.GONE
         scope.launch {
-            runCatching { queue("player_queues/stop") }
+            if (reachable) runCatching { queue("player_queues/stop") }
             client.release()
             scope.cancel()
         }
@@ -874,7 +941,12 @@ class MusicAssistant(
         Unit
     }
 
-    /** The player went away, or can't be used any more (its token refused): the cast ends. */
+    /** Ends the cast once the server has been out of reach for [UNREACHABLE_MS]; a reconnect in time cancels it. */
+    @Volatile private var unreachable: Job? = null
+    /** [UNREACHABLE_MS], shorter in tests. */
+    internal var unreachableMs = UNREACHABLE_MS
+
+    /** The player went away, or can't be used any more (its token refused, its server out of reach): the cast ends. */
     private fun gone() {
         _status.value = _status.value.copy(state = RemoteState.GONE, at = SystemClock.elapsedRealtime())
     }
@@ -883,7 +955,19 @@ class MusicAssistant(
 
     internal fun onEvent(e: MaEvent) {
         when (e.event) {
-            MaClient.CONNECTED -> scope.launch { refresh() }
+            MaClient.CONNECTED -> {
+                unreachable?.cancel()
+                unreachable = null
+                scope.launch { refresh() }
+            }
+            // The phone left home, or the server went down: the client keeps trying, and a moment's
+            // gap (a Wi-Fi handover) is ridden out; past that the cast ends, as a Chromecast's does,
+            // rather than showing a speaker playing that can't be reached.
+            MaClient.DISCONNECTED -> if (unreachable?.isActive != true) unreachable = scope.launch {
+                delay(unreachableMs)
+                Log.w(TAG, "$name's server has been out of reach for ${unreachableMs / 1000} s; the cast ends")
+                gone()
+            }
             MaClient.REFUSED -> gone()
             "player_updated" -> if (e.objectId == playerId) (e.data as? JSONObject)?.let(::onPlayer)
             "player_removed" -> if (e.objectId == playerId) gone()
@@ -981,6 +1065,8 @@ class MusicAssistant(
         /** How many songs before the current one are read, in a queue longer than [ITEMS_MAX]. */
         private const val ITEMS_BEFORE = 100
         private const val ITEMS_SETTLE_MS = 300L
+        /** How long the server may be out of reach before the cast ends. */
+        const val UNREACHABLE_MS = 20_000L
 
         /** How a YouTube song is handed to MA's YouTube Music provider, which fetches it itself. */
         fun youTubeUri(videoId: String, provider: String = "ytmusic") = "$provider://track/$videoId"

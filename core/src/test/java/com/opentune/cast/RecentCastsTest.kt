@@ -35,6 +35,20 @@ class RecentCastsTest {
         assertEquals(listOf("cc-2", "ma:srv1:player1", "cc-1"), RecentCasts.list.value.map { it.id })
     }
 
+    /** Only what the search running now has found is cast to, at the address it has now; never a kept address. */
+    @Test fun onlyWhatTheSearchFoundCanBeCastTo() {
+        MaServer.forget()
+        val moved = chromecast.copy(host = "192.168.1.44")
+        assertEquals(
+            listOf(RecentCasts.Shown(moved, found = true), RecentCasts.Shown(dlna, found = false)),
+            RecentCasts.shown(devices = listOf(moved), playing = null, saved = listOf(chromecast, dlna)),
+        )
+        // The one playing has the card above.
+        assertEquals(listOf(RecentCasts.Shown(dlna, found = false)), RecentCasts.shown(listOf(moved), playing = "cc-1", saved = listOf(chromecast, dlna)))
+        // A speaker of a Music Assistant server that isn't set is left out, found or not.
+        assertEquals(emptyList<RecentCasts.Shown>(), RecentCasts.shown(listOf(musicAssistant), playing = null, saved = listOf(musicAssistant)))
+    }
+
     @Test fun leavesOutWhatItCantRead() {
         val text = """[
             {"id":"x","name":"Future thing","kind":"AIRPLAY","host":"h","port":0},

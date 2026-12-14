@@ -21,6 +21,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.opentune.cast.Cast
+import com.opentune.cast.MaClient
 import com.opentune.cast.MaServer
 import com.opentune.ui.components.FloatingDialog
 import com.opentune.ui.components.SheetButton
@@ -31,6 +32,7 @@ import kotlinx.coroutines.launch
  * Connects a Music Assistant server, so its players (and the speakers Home Assistant
  * knows) show in Play on. With none set, the servers found on the Wi-Fi are there to pick
  * from; the access token is made in Music Assistant's settings and kept encrypted on this phone.
+ * The saved token stays with its server: another address needs its token typed in.
  */
 @Composable
 fun MusicAssistantDialog(onDismiss: () -> Unit) {
@@ -40,6 +42,10 @@ fun MusicAssistantDialog(onDismiss: () -> Unit) {
     val found by MaServer.found.collectAsState()
     val saved by MaServer.hasToken.collectAsState()
     var address by remember { mutableStateOf(MaServer.address.value.orEmpty()) }
+    // Only the server the token was saved with keeps it; another address needs its own.
+    val tokenKept = saved && MaServer.keepsToken(address)
+    val url = MaClient.wsUrlOrNull(address)
+    val needsWss = url != null && !MaClient.secureEnough(url)
     var token by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf<String?>(null) }
@@ -70,14 +76,24 @@ fun MusicAssistantDialog(onDismiss: () -> Unit) {
                 }
                 OutlinedTextField(
                     token, { token = it; result = null },
-                    label = { Text(if (saved) "Access token (saved)" else "Access token") },
-                    placeholder = { if (saved) Text("Leave empty to keep the saved one") },
+                    label = { Text(if (tokenKept) "Access token (saved)" else "Access token") },
+                    placeholder = { if (tokenKept) Text("Leave empty to keep the saved one") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                SheetButton("Test connection", loading = busy, enabled = !busy && address.isNotBlank() && (token.isNotBlank() || saved), onClick = {
+                if (needsWss) {
+                    Text(MaServer.Problem.NEEDS_WSS.message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                } else if (url != null && MaClient.cleartext(url)) {
+                    Text(
+                        // In Tr.t, so it's found for translating: a text with an address in it isn't otherwise.
+                        com.opentune.i18n.Tr.t("Over ws:// the token crosses your Wi-Fi unencrypted. Use a wss:// address if your server has one."),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                SheetButton("Test connection", loading = busy, enabled = !busy && !needsWss && address.isNotBlank() && (token.isNotBlank() || tokenKept), onClick = {
                     busy = true
                     error = null
                     result = null
@@ -103,9 +119,10 @@ fun MusicAssistantDialog(onDismiss: () -> Unit) {
         confirmButton = {
             SheetButton(
                 text = "Save",
-                enabled = !busy && address.isNotBlank() && (token.isNotBlank() || saved),
+                enabled = !busy && !needsWss && address.isNotBlank() && (token.isNotBlank() || tokenKept),
                 onClick = {
-                    if (MaServer.save(address, token.ifBlank { null })) onDismiss() else error = com.opentune.i18n.Tr.t("That address can't be read")
+                    val problem = MaServer.save(address, token.ifBlank { null })
+                    if (problem == null) onDismiss() else error = com.opentune.i18n.Tr.t(problem.message)
                 },
             )
         },

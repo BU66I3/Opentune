@@ -5,24 +5,12 @@ import android.content.ContextWrapper
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import androidx.test.core.app.ApplicationProvider
+import com.opentune.cast.MaServer.Problem
 import com.opentune.cast.MusicAssistantTest.PretendServer
-import java.io.InputStream
-import java.io.OutputStream
+import com.opentune.data.account.FakeSealer
 import java.net.InetAddress
-import java.security.Key
-import java.security.KeyStoreSpi
-import java.security.Provider
-import java.security.SecureRandom
-import java.security.Security
-import java.security.cert.Certificate
-import java.security.spec.AlgorithmParameterSpec
-import java.util.Collections
-import java.util.Date
-import java.util.Enumeration
 import java.util.concurrent.CopyOnWriteArrayList
-import javax.crypto.KeyGeneratorSpi
-import javax.crypto.SecretKey
-import javax.crypto.spec.SecretKeySpec
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -117,7 +105,7 @@ class MaServerTest {
         PretendServer("good-token").use { mine ->
             PretendServer("good-token").use { stranger ->
                 announce("127.0.0.1", stranger.port)
-                assertTrue(MaServer.save("127.0.0.1:${mine.port}", "good-token"))
+                assertNull(MaServer.save("127.0.0.1:${mine.port}", "good-token"))
                 scope.launch { Cast.findServers(context) }
                 scope.launch { Cast.findMusicAssistant() }
                 waitUntil { listed().size == 2 }
@@ -142,31 +130,143 @@ class MaServerTest {
             assertEquals(setOf("http://127.0.0.1:${stranger.port}", "https://ma.example.com"), MaServer.found.value.map { it.address }.toSet())
             assertEquals(0, stranger.connections.get())
             // Picked, it's the server set.
-            assertTrue(MaServer.save("http://127.0.0.1:${stranger.port}", "good-token"))
+            assertNull(MaServer.save("http://127.0.0.1:${stranger.port}", "good-token"))
             assertEquals("good-token", MaServer.tokenFor(stranger.url))
         }
     }
 
-    /** A token isn't kept without the server it's for, and one already kept isn't lost to a slip. */
+    /** A token isn't kept without the server it's for, one already kept isn't lost to a slip, and another server needs its own. */
     @Test fun aTokenIsNotKeptWithoutItsServer() {
         listOf("", "  ", "my server", "http://", "living_room:8095", "ws://[", "fe80::1:8095", "ftp://192.168.1.5").forEach { typed ->
-            assertFalse(typed, MaServer.save(typed, "good-token"))
+            assertEquals(typed, Problem.NOT_AN_ADDRESS, MaServer.save(typed, "good-token"))
             assertFalse(typed, MaServer.hasToken.value)
             assertNull(typed, MaServer.address.value)
             assertNull(typed, MaServer.tokenFor(typed))
         }
-        assertTrue(MaServer.save("192.168.1.5", "good-token"))
-        assertFalse(MaServer.save("my server", "other-token"))
+        // A server with no token is no use: nothing is saved.
+        assertEquals(Problem.NEEDS_TOKEN, MaServer.save("192.168.1.5", null))
+        assertNull(MaServer.address.value)
+        assertNull(MaServer.save("192.168.1.5", "good-token"))
+        assertEquals(Problem.NOT_AN_ADDRESS, MaServer.save("my server", "other-token"))
         assertEquals("192.168.1.5", MaServer.address.value)
         assertEquals("good-token", MaServer.tokenFor("http://192.168.1.5:8095/"))
-        // The server moved: typed in again, it keeps the token, and the old address loses it.
-        assertTrue(MaServer.save("192.168.1.6", null))
-        assertEquals("good-token", MaServer.tokenFor("192.168.1.6"))
+        // The same server written another way keeps it.
+        assertTrue(MaServer.keepsToken("HTTP://192.168.1.5:8095/"))
+        assertNull(MaServer.save("ws://192.168.1.5:8095/ws", null))
+        assertEquals("good-token", MaServer.tokenFor("192.168.1.5"))
+        // Another address doesn't: its token has to be typed, and the saved one stays where it was.
+        assertFalse(MaServer.keepsToken("192.168.1.6"))
+        assertEquals(Problem.NEEDS_TOKEN, MaServer.save("192.168.1.6", null))
+        assertEquals("ws://192.168.1.5:8095/ws", MaServer.address.value)
+        assertNull(MaServer.tokenFor("192.168.1.6"))
+        assertNull(MaServer.save("192.168.1.6", "other-token"))
+        assertEquals("other-token", MaServer.tokenFor("192.168.1.6"))
         assertNull(MaServer.tokenFor("192.168.1.5"))
         // Another port is another server.
         assertNull(MaServer.tokenFor("192.168.1.6:9000"))
         MaServer.forget()
         assertNull(MaServer.tokenFor("192.168.1.6"))
+    }
+
+    /** Test connection with no token typed sends the saved one only to its own server. */
+    @Test fun testingAnotherServerDoesntSendTheSavedToken() {
+        PretendServer("good-token").use { mine ->
+            PretendServer("good-token").use { stranger ->
+                assertNull(MaServer.save(mine.url, "good-token"))
+                // Typed in, or picked from those found on the Wi-Fi, with the token left empty.
+                val other = runBlocking { MaServer.test("127.0.0.1:${stranger.port}", null) }
+                assertTrue(other.isFailure)
+                assertEquals(Problem.NEEDS_TOKEN.message, other.exceptionOrNull()?.message)
+                giveItTime()
+                assertEquals(0, stranger.connections.get())
+                // Its own server, however it's written, is sent it.
+                val report = runBlocking { MaServer.test("http://127.0.0.1:${mine.port}/", null) }
+                assertTrue("$report", report.isSuccess)
+                assertEquals(listOf("good-token"), mine.tokens)
+                // A token typed for the test goes to the address tested.
+                assertTrue(runBlocking { MaServer.test("127.0.0.1:${stranger.port}", "good-token") }.isSuccess)
+                assertEquals(listOf("good-token"), stranger.tokens)
+            }
+        }
+    }
+
+    /** Plain ws:// is for the home network: a server anywhere else needs wss, and a bare name off it gets wss. */
+    @Test fun aServerOffTheHomeNetworkNeedsWss() {
+        assertEquals(Problem.NEEDS_WSS, MaServer.save("ws://ma.example.com:8095", "good-token"))
+        assertEquals(Problem.NEEDS_WSS, MaServer.save("http://203.0.113.5:8095", "good-token"))
+        assertFalse(MaServer.hasToken.value)
+        assertNull(MaServer.address.value)
+        assertEquals("wss://ma.example.com/ws", MaClient.wsUrl("ma.example.com"))
+        assertEquals("wss://ma.example.com:8443/ws", MaClient.wsUrl("ma.example.com:8443"))
+        assertNull(MaServer.save("ma.example.com", "good-token"))
+        assertEquals("good-token", MaServer.tokenFor("https://ma.example.com/"))
+        assertNull(MaServer.save("https://ma.example.com/mass", "good-token"))
+        // Tested, it isn't even opened.
+        val tested = runBlocking { MaServer.test("ws://203.0.113.5:8095", "good-token") }
+        assertEquals(Problem.NEEDS_WSS.message, tested.exceptionOrNull()?.message)
+        // Nor by a client made for one some other way.
+        val client = MaClient("ws://203.0.113.5:8095/ws", { "good-token" })
+        client.retain()
+        try {
+            val failure = runCatching { runBlocking { client.connect() } }.exceptionOrNull()
+            assertTrue("$failure", failure is MaException)
+            assertEquals(Problem.NEEDS_WSS.message, client.problem.value)
+        } finally {
+            client.closeNow()
+        }
+        // On the home network, ws:// stays as it was.
+        assertEquals("ws://homeassistant.local:8095/ws", MaClient.wsUrl("homeassistant.local"))
+        assertEquals("ws://192.168.1.5:8095/ws", MaClient.wsUrl("192.168.1.5"))
+        assertNull(MaServer.save("homeassistant.local:8095", "good-token"))
+    }
+
+    /** What counts as the home network, read from the address alone. */
+    @Test fun homeNetworkAddresses() {
+        listOf(
+            "192.168.1.5", "10.0.0.2", "172.16.0.1", "172.31.255.255", "127.0.0.1", "169.254.10.1", "localhost",
+            "homeassistant", "homeassistant.local", "ma.home.arpa", "nas.internal", "server.lan", "[fe80::1]", "[fd12:3456::1]", "[::1]",
+        ).forEach { assertTrue(it, MaClient.onHomeNetwork(it)) }
+        listOf(
+            "8.8.8.8", "203.0.113.5", "172.32.0.1", "192.169.1.1", "11.0.0.1", "ma.example.com", "local.example.com",
+            "999.168.1.5", "[2001:db8::1]", "",
+            // An address written some other way than a plain dotted quad: a lookup may read it as
+            // a public one (8.8.8.8, 8.0.0.1), so it isn't taken as the home network.
+            "134744072", "0x08080808", "0x8.0x8.0x8.0x8", "010.0.0.1", "10.1", "192.168.010.5",
+        ).forEach { assertFalse(it, MaClient.onHomeNetwork(it)) }
+    }
+
+    /** A redirect on the WebSocket upgrade isn't followed: the token doesn't go where it points. */
+    @Test fun aRedirectDoesntTakeTheToken() {
+        PretendServer("good-token").use { target ->
+            val redirector = java.net.ServerSocket(0)
+            val asked = AtomicInteger()
+            kotlin.concurrent.thread(isDaemon = true) {
+                while (!redirector.isClosed) {
+                    val s = runCatching { redirector.accept() }.getOrNull() ?: break
+                    asked.incrementAndGet()
+                    runCatching {
+                        val input = s.getInputStream().bufferedReader()
+                        while (input.readLine().orEmpty().isNotEmpty()) Unit
+                        s.getOutputStream().write("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:${target.port}/ws\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                        s.getOutputStream().flush()
+                    }
+                    runCatching { s.close() }
+                }
+            }
+            redirector.use {
+                val client = MaClient("ws://127.0.0.1:${redirector.localPort}/ws", { "good-token" }, MaClient.localClient)
+                client.retain()
+                try {
+                    assertTrue(runCatching { runBlocking { client.connect() } }.isFailure)
+                } finally {
+                    client.closeNow()
+                }
+                // Asked, maybe again on retrying, and never sent on.
+                assertTrue(asked.get() >= 1)
+                assertEquals(0, target.connections.get())
+                assertEquals(emptyList<String>(), target.tokens)
+            }
+        }
     }
 
     /** An address that can't be one fails the test of it, rather than ending the app. */
@@ -180,7 +280,7 @@ class MaServerTest {
     @Test fun aSpeakerOnAnotherServerDoesntGetTheToken() {
         PretendServer("new-token").use { old ->
             PretendServer("new-token").use { mine ->
-                MaServer.save(mine.url, "new-token")
+                assertNull(MaServer.save(mine.url, "new-token"))
                 assertFalse(MaServer.allows(speakerOn(old.url)))
                 Cast.connect(context, speakerOn(old.url))
                 waitUntil { Cast.session.value == null }
@@ -273,79 +373,60 @@ class MaServerTest {
         }
     }
 
-    /** Kept on the phone and read again when the app starts: the token is still only its server's. */
+    /** Kept on the phone, sealed, and read again when the app starts: the token is still only its server's. */
     @Test fun theTokenIsForItsServerAfterARestart() {
         val prefs = MaServer::class.java.getDeclaredField("prefs").apply { isAccessible = true }
         val key = MaServer::class.java.getDeclaredField("key").apply { isAccessible = true }
         val saved = context.getSharedPreferences("music_assistant", Context.MODE_PRIVATE)
+        val sealer = FakeSealer()
         fun restart() {
             key.set(MaServer, null)
-            MaServer.init(context)
+            MaServer.init(context, sealer)
         }
-        Security.addProvider(PretendKeyStore())
         try {
-            MaServer.init(context)
-            MaServer.save("192.168.1.5", "good-token")
+            MaServer.init(context, sealer)
+            assertNull(MaServer.save("192.168.1.5", "good-token"))
             assertFalse("good-token" in saved.all.toString())
             restart()
             assertTrue(MaServer.hasToken.value)
             assertEquals("192.168.1.5", MaServer.address.value)
             assertEquals("good-token", MaServer.tokenFor("ws://192.168.1.5:8095/ws"))
             assertNull(MaServer.tokenFor("192.168.1.6"))
-            // As an earlier build could leave it, with no address: kept, for no server until one is set.
+            // A new server's token replaces the old one where it's kept, too.
+            assertNull(MaServer.save("192.168.1.6", "other-token"))
+            restart()
+            assertEquals("other-token", MaServer.tokenFor("192.168.1.6"))
+            assertNull(MaServer.tokenFor("192.168.1.5"))
+            // Kept with no address, as an earlier build could leave it: no server, so no token.
             saved.edit().remove("address").commit()
             restart()
             assertNull(MaServer.address.value)
-            assertNull(MaServer.tokenFor("192.168.1.5"))
-            MaServer.save("192.168.1.7", null)
-            assertEquals("good-token", MaServer.tokenFor("192.168.1.7"))
+            assertFalse(MaServer.hasToken.value)
+            assertFalse(saved.contains("token"))
+            assertEquals(Problem.NEEDS_TOKEN, MaServer.save("192.168.1.7", null))
+            assertNull(MaServer.tokenFor("192.168.1.7"))
             // Nor with one that can't be read.
+            assertNull(MaServer.save("192.168.1.7", "good-token"))
             saved.edit().putString("address", "my server").commit()
             restart()
             assertNull(MaServer.address.value)
             assertNull(MaServer.tokenFor("my server"))
+            // Sealed with a key that's gone (a backup restored on another phone): dropped, not read.
+            assertNull(MaServer.save("192.168.1.7", "good-token"))
+            sealer.key = 2
+            restart()
+            assertFalse(MaServer.hasToken.value)
+            assertNull(MaServer.tokenFor("192.168.1.7"))
+            // Forgotten, the key goes with it.
+            sealer.key = 1
+            assertNull(MaServer.save("192.168.1.7", "good-token"))
+            MaServer.forget()
+            assertEquals(1, sealer.forgotten)
+            assertTrue(saved.all.isEmpty())
         } finally {
             MaServer.forget()
             prefs.set(MaServer, null)
-            Security.removeProvider("AndroidKeyStore")
-        }
-    }
-
-    /** The phone's keystore, as far as [MaServer] uses it; it isn't there off a phone. */
-    class PretendKeyStore : Provider("AndroidKeyStore", 1.0, "for tests") {
-        init {
-            put("KeyStore.AndroidKeyStore", Store::class.java.name)
-            put("KeyGenerator.AES", Generator::class.java.name)
-        }
-
-        class Generator : KeyGeneratorSpi() {
-            override fun engineInit(random: SecureRandom?) = Unit
-            override fun engineInit(params: AlgorithmParameterSpec?, random: SecureRandom?) = Unit
-            override fun engineInit(size: Int, random: SecureRandom?) = Unit
-            override fun engineGenerateKey(): SecretKey = SecretKeySpec(ByteArray(16).also { SecureRandom().nextBytes(it) }, "AES").also { made = it }
-        }
-
-        class Store : KeyStoreSpi() {
-            override fun engineGetKey(alias: String?, password: CharArray?): Key? = made
-            override fun engineDeleteEntry(alias: String?) { made = null }
-            override fun engineLoad(stream: InputStream?, password: CharArray?) = Unit
-            override fun engineStore(stream: OutputStream?, password: CharArray?) = Unit
-            override fun engineGetCertificateChain(alias: String?): Array<Certificate>? = null
-            override fun engineGetCertificate(alias: String?): Certificate? = null
-            override fun engineGetCreationDate(alias: String?): Date? = null
-            override fun engineSetKeyEntry(alias: String?, key: Key?, password: CharArray?, chain: Array<out Certificate>?) = Unit
-            override fun engineSetKeyEntry(alias: String?, key: ByteArray?, chain: Array<out Certificate>?) = Unit
-            override fun engineSetCertificateEntry(alias: String?, cert: Certificate?) = Unit
-            override fun engineAliases(): Enumeration<String> = Collections.emptyEnumeration()
-            override fun engineContainsAlias(alias: String?) = made != null
-            override fun engineSize() = if (made != null) 1 else 0
-            override fun engineIsKeyEntry(alias: String?) = made != null
-            override fun engineIsCertificateEntry(alias: String?) = false
-            override fun engineGetCertificateAlias(cert: Certificate?): String? = null
-        }
-
-        companion object {
-            @Volatile private var made: SecretKey? = null
+            MaServer::class.java.getDeclaredField("sealer").apply { isAccessible = true }.set(MaServer, null)
         }
     }
 }

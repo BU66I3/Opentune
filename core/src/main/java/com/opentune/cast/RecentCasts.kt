@@ -10,9 +10,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * The devices last cast to, newest first, kept on the phone so Play on can offer them at
- * once, before a search has found anything. Each is kept as it was when last connected; a
- * search that finds it again has the fresher address, and Play on uses that.
+ * The devices last cast to, newest first, kept on the phone so Play on can list them at once,
+ * above the rest. Each is kept as it was when last connected, but is only cast to as the search
+ * running now finds it ([shown]): whatever is at its old address may be another device now.
  */
 object RecentCasts {
     private const val TAG = "Cast"
@@ -36,6 +36,18 @@ object RecentCasts {
         _list.value = next
         prefs?.edit()?.putString("recent", toJson(next))?.apply()
     }
+
+    /** A device cast to before, as Play on shows it: [found] by the search running now, [target] is the search's own entry, with the address it has now. */
+    data class Shown(val target: CastTarget, val found: Boolean)
+
+    /**
+     * The [saved] devices to show, but the one [playing] (it has the card above): each the search
+     * has found as [devices] has it, and can be cast to; each it hasn't, as kept, and can't, until
+     * it is. A Music Assistant speaker of a server that isn't set any more is left out.
+     */
+    fun shown(devices: List<CastTarget>, playing: String?, saved: List<CastTarget> = list.value): List<Shown> =
+        saved.filter { it.id != playing && MaServer.allows(it) }
+            .map { r -> devices.firstOrNull { it.id == r.id }?.let { Shown(it, found = true) } ?: Shown(r, found = false) }
 
     fun forget(id: String) {
         val next = _list.value.filterNot { it.id == id }
