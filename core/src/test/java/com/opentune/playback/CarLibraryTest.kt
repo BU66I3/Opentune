@@ -181,7 +181,10 @@ class CarLibraryTest {
     fun aNewEpisodeTappedAfterARestartStillKeepsItsPlace() = runBlocking {
         // A new CarLibrary is the app after a restart: nothing listed yet, as when Android Auto
         // plays an episode row it still shows from before.
-        val fresh = CarLibrary(context).apply { podcasts = FakePodcasts() }
+        val fresh = CarLibrary(context).apply {
+            online = { true }
+            podcasts = FakePodcasts()
+        }
         val tapped = MediaItem.Builder().setMediaId("${CarLibrary.PODCAST_NEW}|epFreshNew2").build()
         val queue = fresh.resolve(listOf(tapped), 0, 0L)
         assertEquals(listOf("epFreshNew2"), queue.mediaItems.map { it.mediaId })
@@ -394,10 +397,10 @@ class CarLibraryTest {
             songs.map(com.opentune.data.library.SongRef::of), index = 1, positionMs = 54_321L, source = "Road trip",
             tiers = listOf(com.opentune.data.model.QueueTier.CONTEXT, com.opentune.data.model.QueueTier.USER, com.opentune.data.model.QueueTier.AUTOPLAY),
         )
-        val browser = CarLibrary(context) { saved }
+        val browser = CarLibrary(context) { saved }.apply { online = { true } }
         val tile = browser.homeResumeItems().first()
         assertEquals(CarLibrary.RESUME_QUEUE, tile.mediaId)
-        val resolved = CarLibrary(context) { saved }.resolve(listOf(tile), 0, 0)
+        val resolved = CarLibrary(context) { saved }.apply { online = { true } }.resolve(listOf(tile), 0, 0)
         assertEquals(songs.map { it.videoId }, resolved.mediaItems.map { it.mediaId })
         assertEquals(1, resolved.startIndex)
         assertEquals(54_321L, resolved.startPositionMs)
