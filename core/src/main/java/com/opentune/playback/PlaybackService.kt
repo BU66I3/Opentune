@@ -145,7 +145,11 @@ class PlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
 
     /** What Android Auto and other media browsers can browse; see [CarLibrary]. */
-    private val car by lazy { CarLibrary(this, background = scope) }
+    private val car by lazy {
+        CarLibrary(this, background = scope, onRowsChanged = { parent, count ->
+            mediaSession?.notifyChildrenChanged(parent, count, null)
+        })
+    }
     private var carConnection: CarConnection? = null
     private var carConnectionType = CarConnection.CONNECTION_TYPE_NOT_CONNECTED
     private val carConnectionObserver = Observer<Int> { type ->
