@@ -4,6 +4,9 @@ import android.app.Application
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.test.core.app.ApplicationProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.CommandButton
 import org.junit.Assert.assertEquals
@@ -31,6 +34,25 @@ class CarSeekControlsTest {
         val buttons = CarSeekControls.buttons()
         assertEquals(listOf(CommandButton.ICON_SKIP_BACK_10, CommandButton.ICON_SKIP_FORWARD_10), buttons.map { it.icon })
         assertEquals(listOf(CarSeekControls.BACK, CarSeekControls.FORWARD), buttons.map { it.sessionCommand?.customAction })
+    }
+
+    @Test
+    fun carSlotsReplaceTheDisplayedButtonsWhilePlayerCommandsRemainAvailable() {
+        val player = ExoPlayer.Builder(ApplicationProvider.getApplicationContext<Application>()).build()
+        try {
+            player.setMediaItems(listOf(
+                MediaItem.fromUri("https://example.test/one.mp3"),
+                MediaItem.fromUri("https://example.test/two.mp3"),
+                MediaItem.fromUri("https://example.test/three.mp3"),
+            ), 1, 0L)
+            val layout = CommandButton.DisplayConstraints.Builder().build().resolve(CarSeekControls.buttons(), player)
+            assertEquals(CarSeekControls.back, layout.single { it.slots.get(0) == CommandButton.SLOT_BACK }.sessionCommand)
+            assertEquals(CarSeekControls.forward, layout.single { it.slots.get(0) == CommandButton.SLOT_FORWARD }.sessionCommand)
+            assertTrue(player.isCommandAvailable(Player.COMMAND_SEEK_TO_PREVIOUS))
+            assertTrue(player.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT))
+        } finally {
+            player.release()
+        }
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.opentune.playback
 import android.app.Application
 import android.graphics.Bitmap
 import android.os.Bundle
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -10,13 +11,21 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaSession
 import androidx.test.core.app.ApplicationProvider
+import com.opentune.data.audiobooks.Audiobooks
+import com.opentune.data.download.DownloadEntry
+import com.opentune.data.download.DownloadState
+import com.opentune.data.download.Downloads
 import com.opentune.data.history.History
+import com.opentune.data.library.SongRef
+import com.opentune.data.model.ShelfItem
 import com.opentune.data.library.LibraryStore
 import com.opentune.data.model.Song
 import com.opentune.data.podcasts.PodcastEpisode
 import com.opentune.data.podcasts.PodcastShow
 import com.opentune.data.podcasts.Podcasts
 import com.opentune.data.settings.AppSettings
+import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -345,6 +354,145 @@ class CarLibraryTest {
         books.save(last, 60_000L, "A book", "Reader", reachedEnd = true)
         books.init(context)
         assertTrue(car.homeResumeItems().none { it.mediaId.startsWith("${CarLibrary.BOOK_CONTINUE}|book:carFinished/") })
+    }
+
+    @Test
+    fun finishedChapterStartsAtTheBeginningEvenWithOldSavedProgress() = runBlocking {
+        val book = "finished-book"
+        val last = "book:$book/2.mp3"
+        // A completed book saved by a build without the chapter-end fields.
+        context.getSharedPreferences("audiobooks", 0).edit().putString("progress",
+            """[{"book":"$book","chapter":"$last","pos":60000,"at":1,"title":"Book","author":"Reader","finished":true}]""")
+            .commit()
+        Audiobooks.init(context)
+        val row = MediaItem.Builder().setMediaId("${CarLibrary.BOOK_PAGE}$book|$last").build()
+        assertNull(Audiobooks.resumeAt(last))
+        assertEquals(0L, car.resolve(listOf(row), 0, 0L).startPositionMs)
+    }
+
+    @Test
+    fun chapterEndIsNeverAResumePointEvenWhenTheBookIsUnfinished() = runBlocking {
+        val book = "repeat-book"
+        val first = "book:$book/1.mp3"
+        Audiobooks.init(context)
+        Audiobooks.rememberChapters(book, listOf(
+            Audiobooks.Chapter(first, 1, "First", 60_000),
+            Audiobooks.Chapter("book:$book/2.mp3", 2, "Second", 60_000),
+        ))
+        Audiobooks.save(first, 60_000L, "Book", "Reader", reachedEnd = true)
+        Audiobooks.init(context)
+        val row = MediaItem.Builder().setMediaId("${CarLibrary.BOOK_PAGE}$book|$first").build()
+        assertEquals(false, Audiobooks.progress.value[book]?.finished)
+        assertNull(Audiobooks.resumeAt(first))
+        assertEquals(0L, car.resolve(listOf(row), 0, 0L).startPositionMs)
+        Audiobooks.save(first, 42_000L, "Book", "Reader", durationMs = 60_000L)
+        assertEquals(42_000L, Audiobooks.resumeAt(first))
+    }
+
+    @Test
+    fun continueBookResolvesTheChapterAndPositionAtTheTimeOfTheTap() = runBlocking {
+        val book = "book-progress-changes"
+        val first = "book:$book/1.mp3"
+        val latest = "book:$book/2.mp3"
+        Audiobooks.init(context)
+        Audiobooks.save(first, 45_000L, "Book", "Reader")
+        val tile = car.homeResumeItems().single { it.mediaId == "${CarLibrary.BOOK_CONTINUE}|$first" }
+        Audiobooks.save(latest, 2_000L, "Book", "Reader")
+        val queue = car.resolve(listOf(tile), 0, 45_000L)
+        assertEquals(latest, queue.mediaItems[queue.startIndex].mediaId)
+        assertEquals(2_000L, queue.startPositionMs)
+        assertTrue(CarLibrary.hasExplicitEpisodeStart(queue.mediaItems[queue.startIndex], Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED))
+    }
+
+    @Test
+    fun resumeTileKeepsTheLiveQueueIncludingItsPositionShuffleAndRepeat() = runBlocking {
+        val service = Robolectric.buildService(PlaybackService::class.java).create()
+        try {
+            val controller = MediaSession.ControllerInfo.createTestOnlyControllerInfo("car", 0, 0, 0, 0, true, Bundle.EMPTY, true)
+            val player = service.get().onGetSession(controller)!!.player
+            val live = listOf(songs[1], songs[0]).map { it.toMediaItem() }
+            player.setMediaItems(live, 1, 72_000L)
+            player.shuffleModeEnabled = true
+            player.repeatMode = Player.REPEAT_MODE_ALL
+            val queueBefore = (0 until player.mediaItemCount).map(player::getMediaItemAt)
+            assertEquals(live.map { it.mediaId }, queueBefore.map { it.mediaId })
+            val tile = MediaItem.Builder().setMediaId(CarLibrary.RESUME_QUEUE).build()
+            val resolved = CarLibrary(context) { error("The saved queue must not be read") }
+                .resolve(listOf(tile), 0, 0L, currentQueueAvailable = player.mediaItemCount > 0)
+            player.setMediaItems(resolved.mediaItems, resolved.startIndex, resolved.startPositionMs)
+            assertEquals(queueBefore, (0 until player.mediaItemCount).map(player::getMediaItemAt))
+            assertEquals(1, player.currentMediaItemIndex)
+            assertEquals(72_000L, player.currentPosition)
+            assertTrue(player.shuffleModeEnabled)
+            assertEquals(Player.REPEAT_MODE_ALL, player.repeatMode)
+        } finally {
+            service.destroy()
+        }
+    }
+
+    @Test
+    fun downloadedBookUsesChapterNumbersThenSupportsOlderFilesWithoutCatalogueData() = runBlocking {
+        Audiobooks.init(context)
+        val known = "numbered-book"
+        val old = "legacy-numbered-book"
+        val one = "book:$known/z-last-name.mp3"
+        val two = "book:$known/b-middle-name.mp3"
+        val ten = "book:$known/a-first-name.mp3"
+        Audiobooks.rememberChapters(known, listOf(
+            Audiobooks.Chapter(ten, 10, "Tenth", 60_000),
+            Audiobooks.Chapter(one, 1, "First", 60_000),
+            Audiobooks.Chapter(two, 2, "Second", 60_000),
+        ))
+        Audiobooks.init(context)
+        val older = (listOf(1, 2, 10, 11)).map { "book:$old/$it.mp3" }
+        val ranked = listOf(one, two, ten)
+        withDownloadedChapters(ranked + older) {
+            val folders = car.children(CarLibrary.DOWNLOAD_BOOKS, null)
+            val knownRows = car.children(folders.single { it.mediaId.endsWith(":$known") }.mediaId, null)
+            val oldRows = car.children(folders.single { it.mediaId.endsWith(":$old") }.mediaId, null)
+            assertEquals(ranked, knownRows.map { it.mediaId.substringAfter('|') })
+            assertEquals(older, oldRows.map { it.mediaId.substringAfter('|') })
+        }
+    }
+
+    @Test
+    fun bookInLibraryPagesAllChaptersAndOldIdsStillQueueTheWholeBook() = runBlocking {
+        val book = "long-library-book"
+        val ids = (1..101).map { "book:$book/$it.mp3" }
+        withDownloadedChapters(ids) {
+            val parent = CarLibrary.BOOK_PAGE + book
+            val pages = car.children(parent, null)
+            assertEquals(2, pages.size)
+            assertEquals(100, car.children(pages.first().mediaId, null).size)
+            val last = car.children(pages.last().mediaId, null).single()
+            assertEquals("$parent|${ids.last()}", last.mediaId)
+            val queue = CarLibrary(context).resolve(listOf(last), 0, C.TIME_UNSET)
+            assertEquals(ids, queue.mediaItems.map { it.mediaId })
+            assertEquals(100, queue.startIndex)
+        }
+    }
+
+    @Test
+    fun accountPlaylistsRefreshEvenWithCacheAndUseItOnlyWhenNeeded() = runBlocking {
+        val cached = listOf(ShelfItem("Old", "", null, null, "PLOld"))
+        val updated = listOf(ShelfItem("New", "", null, null, "PLNew"))
+        assertEquals(updated, car.accountPlaylists(cached, online = true) { updated })
+        assertEquals(emptyList<ShelfItem>(), car.accountPlaylists(cached, online = true) { emptyList() })
+        assertEquals(cached, car.accountPlaylists(cached, online = true) { throw IOException("Disconnected during refresh") })
+        assertEquals(cached, car.accountPlaylists(cached, online = false) { error("An offline browse must not fetch playlists") })
+    }
+
+    private suspend fun withDownloadedChapters(ids: List<String>, check: suspend () -> Unit) {
+        val file = File(context.cacheDir, "car-chapter.mp3").apply { writeText("local audio") }
+        ids.forEach { id ->
+            Downloads.put(id) { DownloadEntry(SongRef(id, id, "Reader"), DownloadState.DONE, path = file.path) }
+        }
+        try {
+            check()
+        } finally {
+            file.delete()
+            ids.forEach { id -> Downloads.put(id) { it!!.copy(state = DownloadState.FAILED) } }
+        }
     }
 
     @Test

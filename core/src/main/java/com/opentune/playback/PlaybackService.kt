@@ -19,7 +19,9 @@ import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.os.SystemClock
 import androidx.annotation.OptIn
+import androidx.car.app.connection.CarConnection
 import androidx.core.net.toUri
+import androidx.lifecycle.Observer
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
@@ -144,6 +146,14 @@ class PlaybackService : MediaLibraryService() {
 
     /** What Android Auto and other media browsers can browse; see [CarLibrary]. */
     private val car by lazy { CarLibrary(this) }
+    private var carConnection: CarConnection? = null
+    private var carConnectionType = CarConnection.CONNECTION_TYPE_NOT_CONNECTED
+    private val carConnectionObserver = Observer<Int> { type ->
+        if (carConnectionType != type) {
+            carConnectionType = type
+            refreshButtons()
+        }
+    }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var castMirror: CastMirror? = null
@@ -998,6 +1008,7 @@ class PlaybackService : MediaLibraryService() {
             .setSessionActivity(sessionActivity)
             .apply { PlaybackHooks.sessionArtwork?.let { setBitmapLoader(it(this@PlaybackService)) } }
             .build()
+        carConnection = CarConnection(this).also { it.type.observeForever(carConnectionObserver) }
         // Another of the person's devices playing (Connect): the notification shows and controls that one.
         scope.launch { com.opentune.data.connect.Connect.controlling.collect { showRemote(it, sessionActivity) } }
         // On the watch, controlling another device keeps Connect going with the app closed, so its
@@ -1457,6 +1468,8 @@ class PlaybackService : MediaLibraryService() {
     }
 
     override fun onDestroy() {
+        carConnection?.type?.removeObserver(carConnectionObserver)
+        carConnection = null
         if (com.opentune.playback.nativeout.NativeOutputProvider.onBitPerfectDsp === bitPerfectDspHook) {
             com.opentune.playback.nativeout.NativeOutputProvider.onBitPerfectDsp = null
         }
@@ -1564,7 +1577,6 @@ class PlaybackService : MediaLibraryService() {
             val seek = carControls && canSeekSpokenAudio(session.player)
             return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
                 .setAvailableSessionCommands(sessionCommands(carControls))
-                .setAvailablePlayerCommands(playerCommands(seek))
                 .setMediaButtonPreferences(mediaButtons(seek))
                 .build()
         }
@@ -1632,7 +1644,9 @@ class PlaybackService : MediaLibraryService() {
             startIndex: Int,
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
-            car.resolve(mediaItems, startIndex, startPositionMs)
+            val player = mediaSession.player
+            val canKeepQueue = (player is FadingSessionPlayer || player is MusicAssistantPlayer) && player.mediaItemCount > 0
+            car.resolve(mediaItems, startIndex, startPositionMs, currentQueueAvailable = canKeepQueue)
         }
 
         override fun onGetLibraryRoot(
@@ -1642,6 +1656,10 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<MediaItem>> {
             // A car system that shows fewer than four tabs says so here; the root's children are trimmed to it.
             car.rootRequested(browser, params?.extras)
+            // Media3's legacy browser registers before this callback and skips onPostConnect.
+            if (browser.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION &&
+                isCarController(session, browser)
+            ) refreshButtons()
             return Futures.immediateFuture(
                 LibraryResult.ofItem(car.root(), LibraryParams.Builder().setExtras(car.rootExtras()).build()),
             )
@@ -1702,10 +1720,18 @@ class PlaybackService : MediaLibraryService() {
     private fun isCarController(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
         session.isAutoCompanionController(controller) || session.isAutomotiveController(controller)
 
+    private fun isConnectedCar(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        when (carConnectionType) {
+            CarConnection.CONNECTION_TYPE_PROJECTION -> session.isAutoCompanionController(controller)
+            CarConnection.CONNECTION_TYPE_NATIVE -> session.isAutomotiveController(controller)
+            else -> false
+        }
+
+    // Legacy browser entries can outlive the head-unit connection in Media3 1.11.
     private fun hasLegacyCar(session: MediaSession, excluding: MediaSession.ControllerInfo? = null): Boolean =
-        session.connectedControllers.any {
+        carConnectionType != CarConnection.CONNECTION_TYPE_NOT_CONNECTED && session.connectedControllers.any {
             it != excluding && it.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION &&
-                isCarController(session, it)
+                isConnectedCar(session, it)
         }
 
     // Legacy Android Auto reads the shared platform session through Media3's notification
@@ -1714,7 +1740,7 @@ class PlaybackService : MediaLibraryService() {
         session: MediaSession,
         controller: MediaSession.ControllerInfo,
         legacyCar: Boolean = hasLegacyCar(session),
-    ): Boolean = isCarController(session, controller) || (legacyCar &&
+    ): Boolean = isConnectedCar(session, controller) || (legacyCar &&
         (session.isMediaNotificationController(controller) ||
             controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION))
 
@@ -1729,16 +1755,6 @@ class PlaybackService : MediaLibraryService() {
             .add(SHUFFLE_COMMAND)
             .apply { if (carControls) add(CarSeekControls.back).add(CarSeekControls.forward) }
             .build()
-
-    private fun playerCommands(seek: Boolean): Player.Commands =
-        MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon().apply {
-            if (seek) {
-                remove(Player.COMMAND_SEEK_TO_PREVIOUS)
-                remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-                remove(Player.COMMAND_SEEK_TO_NEXT)
-                remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-            }
-        }.build()
 
     private fun mediaButtons(seek: Boolean = false): List<CommandButton> {
         val player = mediaSession?.player
@@ -1870,7 +1886,9 @@ class PlaybackService : MediaLibraryService() {
                 if (isCarController(session, controller) || session.isMediaNotificationController(controller)) {
                     val carControls = hasCarSeekControls(session, controller, legacyCar)
                     val seek = carControls && spoken
-                    session.setAvailableCommands(controller, sessionCommands(carControls), playerCommands(seek))
+                    // Slot preferences change what the car draws. Keep transport commands for
+                    // the wheel, voice controls and controllers that do not render these buttons.
+                    session.setAvailableCommands(controller, sessionCommands(carControls), MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
                     session.setMediaButtonPreferences(controller, mediaButtons(seek))
                 }
             }
@@ -1974,8 +1992,10 @@ class PlaybackService : MediaLibraryService() {
             // A podcast episode, or anything else much longer than a song, picks up where it was left.
             if (mediaItem != null && !CarLibrary.hasExplicitEpisodeStart(mediaItem, reason)) {
                 val id = mediaItem.mediaId
-                val at = com.opentune.data.audiobooks.Audiobooks.resumeAt(id) ?: Podcasts.resumeAt(id)
-                ?: com.opentune.data.library.ResumePoints.resumeAt(id)
+                val at = if (com.opentune.data.audiobooks.Audiobooks.isChapter(id)) {
+                    if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT) null
+                    else com.opentune.data.audiobooks.Audiobooks.resumeAt(id)
+                } else Podcasts.resumeAt(id) ?: com.opentune.data.library.ResumePoints.resumeAt(id)
                 if (at != null) mediaSession?.player?.takeIf { it.currentPosition < RESUME_SLACK_MS }?.seekTo(at)
             }
             // The same song on a better stream is not a new listen.
@@ -2023,7 +2043,7 @@ class PlaybackService : MediaLibraryService() {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_ENDED) {
-                mediaSession?.player?.let { saveBookChapter(it.currentMediaItem, it.currentPosition, reachedEnd = true) }
+                mediaSession?.player?.let { saveBookChapter(it.currentMediaItem, it.currentPosition, reachedEnd = true, durationMs = it.duration) }
             }
             publishSongPlaying()
             watchStall(playbackState)
@@ -2292,18 +2312,18 @@ class PlaybackService : MediaLibraryService() {
     private fun saveEpisodePosition(player: Player) {
         val id = player.currentMediaItem?.mediaId ?: return
         val duration = player.duration.takeIf { it > 0 } ?: 0L
-        if (saveBookChapter(player.currentMediaItem, player.currentPosition, player.playbackState == Player.STATE_ENDED)) return
+        if (saveBookChapter(player.currentMediaItem, player.currentPosition, player.playbackState == Player.STATE_ENDED, duration)) return
         if (Podcasts.isEpisode(id)) Podcasts.savePosition(id, player.currentPosition, duration)
         else com.opentune.data.library.ResumePoints.save(id, player.currentPosition, duration)
     }
 
-    private fun saveBookChapter(item: MediaItem?, positionMs: Long, reachedEnd: Boolean): Boolean {
+    private fun saveBookChapter(item: MediaItem?, positionMs: Long, reachedEnd: Boolean, durationMs: Long = 0L): Boolean {
         val id = item?.mediaId ?: return false
         if (!com.opentune.data.audiobooks.Audiobooks.isChapter(id)) return false
         val metadata = item.mediaMetadata
         com.opentune.data.audiobooks.Audiobooks.save(
             id, positionMs.coerceAtLeast(0), metadata.albumTitle?.toString().orEmpty(),
-            metadata.artist?.toString().orEmpty(), reachedEnd,
+            metadata.artist?.toString().orEmpty(), reachedEnd, durationMs,
         )
         return true
     }

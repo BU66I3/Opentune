@@ -36,6 +36,7 @@ import com.opentune.data.podcasts.Podcasts
 import com.opentune.data.releases.NewReleases
 import com.opentune.data.settings.AppSettings
 import com.opentune.data.subsonic.Subsonic
+import com.opentune.i18n.Tr
 import com.opentune.ui.theme.AppIcons
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -127,6 +128,7 @@ class CarLibrary(
             parentId == DOWNLOAD_BOOKS -> downloadedBooks()
             parentId == PODCASTS -> podcastItems()
             parentId == BOOKS -> books()
+            parentId.startsWith(BOOK_CHAPTER_PAGE) -> bookChapterPage(parentId)
             parentId.startsWith(BOOK_PAGE) -> bookItems(parentId)
             parentId == BOOK_CONTINUE -> bookResumeRows()
             // Each episode row on its own, so a tapped episode still resolves after the app restarts.
@@ -179,11 +181,21 @@ class CarLibrary(
      * brings its list with it (see [queueFor]); a spoken request ("play … on OpenTune")
      * plays the best match, and autoplay carries on after it.
      */
-    suspend fun resolve(items: List<MediaItem>, startIndex: Int, startPositionMs: Long): MediaSession.MediaItemsWithStartPosition {
+    suspend fun resolve(
+        items: List<MediaItem>,
+        startIndex: Int,
+        startPositionMs: Long,
+        currentQueueAvailable: Boolean = false,
+    ): MediaSession.MediaItemsWithStartPosition {
         val single = items.singleOrNull()
         if (single != null) {
-            if (single.mediaId == RESUME_QUEUE) return resumeQueue()
-                ?: throw UnsupportedOperationException("Nothing to resume")
+            if (single.mediaId == RESUME_QUEUE) {
+                if (currentQueueAvailable) {
+                    val keepQueue = MediaItem.Builder().setMediaId(RESUME_QUEUE).setUri(Uri.EMPTY).setTag(KeepCurrentQueue).build()
+                    return MediaSession.MediaItemsWithStartPosition(listOf(keepQueue), 0, C.TIME_UNSET)
+                }
+                return resumeQueue() ?: throw UnsupportedOperationException("Nothing to resume")
+            }
             val query = single.requestMetadata.searchQuery
             if (single.mediaId.isEmpty() && query != null) return voice(query)
             val (listedIn, videoId) = split(single.mediaId) ?: (null to single.mediaId)
@@ -191,15 +203,8 @@ class CarLibrary(
             // an id saved from then (what a car last played) still plays on through them all.
             val parent = if (listedIn == DOWNLOADS) DOWNLOADS_ALL else listedIn
             val download = parent?.let(::isDownloadNode) == true
-            val book = Audiobooks.isChapter(videoId) && !download
-            if (parent == BOOK_CONTINUE && book) {
-                val pageId = BOOK_PAGE + Uri.encode(Audiobooks.bookOf(videoId))
-                bookItems(pageId)
-                val chapters = listed[pageId].orEmpty()
-                val at = chapters.indexOfFirst { it.videoId == videoId }
-                if (at >= 0) return queue(chapters, at, bookPosition(videoId, startPositionMs), explicit = startPositionMs > 0)
-                val saved = Audiobooks.progress.value[Audiobooks.bookOf(videoId)]?.takeIf { it.chapterId == videoId }
-                if (saved != null) return queue(listOf(bookSong(saved)), 0, bookPosition(videoId, startPositionMs), explicit = startPositionMs > 0)
+            if (parent == BOOK_CONTINUE && Audiobooks.isChapter(videoId)) {
+                continueBook(Audiobooks.bookOf(videoId))?.let { return it }
             }
             if (parent?.startsWith(PODCAST_PREFIX) == true) {
                 Podcasts.progress.value[videoId]?.episode?.let { episode ->
@@ -282,9 +287,19 @@ class CarLibrary(
     private fun episodePosition(id: String, requested: Long): Long =
         if (requested > 0) requested else Podcasts.resumeAt(id) ?: requested
 
+    private suspend fun continueBook(bookId: String): MediaSession.MediaItemsWithStartPosition? {
+        val chapters = bookChapters(bookId)
+        // The row may have been listed before the listener moved to another chapter.
+        val saved = Audiobooks.progress.value[bookId] ?: return null
+        if (saved.finished && chapters.isNotEmpty()) return queue(chapters, 0, 0L, explicit = true)
+        val index = chapters.indexOfFirst { it.videoId == saved.chapterId }
+        val position = saved.positionFor(saved.chapterId) ?: 0L
+        return if (index >= 0) queue(chapters, index, position, explicit = true)
+        else queue(listOf(bookSong(saved)), 0, position, explicit = true)
+    }
+
     private fun bookPosition(id: String, requested: Long): Long =
-        if (requested > 0) requested
-        else Audiobooks.progress.value[Audiobooks.bookOf(id)]?.takeIf { it.chapterId == id }?.positionMs ?: requested
+        if (requested > 0) requested else Audiobooks.progress.value[Audiobooks.bookOf(id)]?.positionFor(id) ?: requested
 
     /** A queue item for anything a controller sends: the app's own, or a browsed song. */
     fun toQueueItem(item: MediaItem): MediaItem {
@@ -385,13 +400,19 @@ class CarLibrary(
         }
         if (AccountStore.signedIn.value) {
             val cached = LibraryCache.playlists.value
-            val account = if (cached.isEmpty() && AppSettings.isOnline()) loadOr(cached) { MusicRepository.libraryPlaylists() } else cached
+            val account = accountPlaylists(cached, AppSettings.isOnline()) { MusicRepository.libraryPlaylists() }
             com.opentune.data.library.PlaylistLinks.unlinked(account, local).forEach { list ->
                 list.browseId?.let { add(browseFolder(it, list.title, list.subtitle, list.thumbnailUrl, null, fallbackIcon = icon)) }
             }
         }
         addAll(savedLists(BrowseType.PLAYLIST))
     }.distinctBy { it.mediaId }
+
+    internal suspend fun accountPlaylists(
+        cached: List<ShelfItem>,
+        online: Boolean,
+        load: suspend () -> List<ShelfItem>,
+    ): List<ShelfItem> = if (online) loadOr(cached, load) else cached
 
     private fun savedLists(type: BrowseType): List<MediaItem> =
         LibraryStore.savedLists.value.filter { MusicRepository.typeOf(it.browseId) == type }.map {
@@ -498,17 +519,8 @@ class CarLibrary(
             else -> emptyList()
         }
         listed[parent] = list
-        if (page == null && list.size > MAX_SONGS) {
-            return list.chunked(MAX_SONGS).mapIndexed { index, rows ->
-                val first = index * MAX_SONGS + 1
-                folder(DOWNLOAD_PAGE + Uri.encode(parent) + ":" + index,
-                    com.opentune.i18n.Tr.f("Items {0}–{1}", first, first + rows.lastIndex),
-                    artworkId = downloadCover(rows), fallbackIcon = AppIcons.Download)
-            }
-        }
-        val start = (page ?: 0).toLong() * MAX_SONGS
-        if (start >= list.size) return emptyList()
-        val rows = list.subList(start.toInt(), minOf(start + MAX_SONGS, list.size.toLong()).toInt())
+        if (page == null && list.size > MAX_SONGS) return pageFolders(DOWNLOAD_PAGE, parent, list, AppIcons.Download)
+        val rows = pageRows(list, page ?: 0)
         return when {
             parent.startsWith(DOWNLOAD_SHOW) -> episodes(parent, downloadedEpisodes(rows), null, rememberList = false)
             parent.startsWith(DOWNLOAD_BOOK) -> chapterRows(parent, rows)
@@ -516,12 +528,30 @@ class CarLibrary(
         }
     }
 
-    private fun downloadPage(id: String): List<MediaItem> {
-        val payload = id.removePrefix(DOWNLOAD_PAGE)
+    private fun pageFolders(prefix: String, parent: String, list: List<Song>, icon: Int): List<MediaItem> =
+        list.chunked(MAX_SONGS).mapIndexed { index, rows ->
+            val first = index * MAX_SONGS + 1
+            folder(prefix + Uri.encode(parent) + ":" + index,
+                Tr.f("Items {0}–{1}", first, first + rows.lastIndex),
+                artworkId = downloadCover(rows), fallbackIcon = icon)
+        }
+
+    private fun pageRows(list: List<Song>, page: Int): List<Song> {
+        val start = page.toLong() * MAX_SONGS
+        if (start >= list.size) return emptyList()
+        return list.subList(start.toInt(), minOf(start + MAX_SONGS, list.size.toLong()).toInt())
+    }
+
+    private fun pageId(id: String, prefix: String): Pair<String, Int>? {
+        val payload = id.removePrefix(prefix)
         val parent = Uri.decode(payload.substringBeforeLast(':', ""))
-        val page = payload.substringAfterLast(':').toIntOrNull()
-        return if (page != null && page >= 0 && isDownloadNode(parent)) downloadRows(parent, page)
-        else emptyList()
+        val page = payload.substringAfterLast(':').toIntOrNull()?.takeIf { it >= 0 } ?: return null
+        return parent to page
+    }
+
+    private fun downloadPage(id: String): List<MediaItem> {
+        val (parent, page) = pageId(id, DOWNLOAD_PAGE) ?: return emptyList()
+        return if (isDownloadNode(parent)) downloadRows(parent, page) else emptyList()
     }
 
     private fun downloadedBooks(): List<MediaItem> = downloadedFiles().filter { Audiobooks.isChapter(it.videoId) }
@@ -531,9 +561,12 @@ class CarLibrary(
                 first.artist, artworkId = downloadCover(songs), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, fallbackIcon = AppIcons.MenuBook)
         }
 
-    private fun downloadedChapters(bookId: String): List<Song> =
-        downloadedFiles().filter { Audiobooks.isChapter(it.videoId) && Audiobooks.bookOf(it.videoId) == bookId }
-            .sortedBy { it.videoId }
+    private fun downloadedChapters(bookId: String): List<Song> {
+        val files = downloadedFiles()
+            .filter { Audiobooks.isChapter(it.videoId) && Audiobooks.bookOf(it.videoId) == bookId }
+            .associateBy(Song::videoId)
+        return Audiobooks.orderChapters(bookId, files.keys.toList()).map(files::getValue)
+    }
 
     private suspend fun books(): List<MediaItem> {
         val started = Audiobooks.inProgress().map { Audiobooks.Book(it.bookId, it.title, it.author) }
@@ -551,24 +584,31 @@ class CarLibrary(
         }
     }
 
-    private suspend fun bookItems(parent: String): List<MediaItem> {
-        val id = Uri.decode(parent.removePrefix(BOOK_PAGE))
-        val page = bookPages[id] ?: if (AppSettings.isOnline()) loadOr(null) {
+    private suspend fun bookChapterPage(id: String): List<MediaItem> {
+        val (parent, page) = pageId(id, BOOK_CHAPTER_PAGE) ?: return emptyList()
+        return if (parent.startsWith(BOOK_PAGE)) bookItems(parent, page) else emptyList()
+    }
+
+    private suspend fun bookItems(parent: String, page: Int? = null): List<MediaItem> {
+        val list = bookChapters(Uri.decode(parent.removePrefix(BOOK_PAGE)))
+        listed[parent] = list
+        if (page == null && list.size > MAX_SONGS) return pageFolders(BOOK_CHAPTER_PAGE, parent, list, AppIcons.MenuBook)
+        return chapterRows(parent, pageRows(list, page ?: 0))
+    }
+
+    private suspend fun bookChapters(id: String): List<Song> {
+        val online = AppSettings.isOnline()
+        val page = bookPages[id] ?: if (online) loadOr(null) {
             Audiobooks.book(id).also {
                 if (bookPages.size >= MAX_SONGS) bookPages.clear()
                 bookPages[id] = it
             }
         } else null
         val songs = page?.let { b -> b.chapters.map { it.toSong(b.book) } }.orEmpty()
-        val offline = downloadedChapters(id)
-        val current = Audiobooks.progress.value[id]
-        val available = if (AppSettings.isOnline()) songs else songs.filter { Downloads.fileFor(it.videoId) != null }
-        return chapters(parent, available.ifEmpty { offline.ifEmpty { listOfNotNull(current?.let(::bookSong)) } })
-    }
-
-    private fun chapters(parent: String, list: List<Song>): List<MediaItem> {
-        listed[parent] = list
-        return chapterRows(parent, list.take(MAX_SONGS))
+        val available = if (online) songs else songs.filter { Downloads.fileFor(it.videoId) != null }
+        return available.ifEmpty {
+            downloadedChapters(id).ifEmpty { listOfNotNull(Audiobooks.progress.value[id]?.let(::bookSong)) }
+        }
     }
 
     private fun chapterRows(parent: String, rows: List<Song>): List<MediaItem> = rows.map {
@@ -581,7 +621,7 @@ class CarLibrary(
         Song(book.chapterId, book.title, book.author, Audiobooks.Book(book.bookId, book.title, book.author).coverUrl, albumName = book.title)
 
     private fun bookResumeRows(): List<MediaItem> = Audiobooks.inProgress().filter { it.positionMs > 0 && !it.finished }.take(PER_SHELF).map {
-        song(BOOK_CONTINUE, bookSong(it), "Continue books", type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = AppIcons.MenuBook)
+        song(BOOK_CONTINUE, bookSong(it), Tr.t("Continue books"), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = AppIcons.MenuBook)
     }
 
     private suspend fun <T> loadOr(fallback: T, load: suspend () -> T): T =
@@ -806,6 +846,12 @@ class CarLibrary(
         const val ROOT = "root"
         private const val BROWSE = "browse"
         private object ExplicitEpisodeStart
+        private object KeepCurrentQueue
+
+        // Media3 applies every successful browse request with setMediaItems before calling play.
+        // A local tag tells the session player to leave its queue and position in place.
+        internal fun keepsCurrentQueue(item: MediaItem): Boolean = item.localConfiguration?.tag === KeepCurrentQueue
+        internal fun keepsCurrentQueue(items: List<MediaItem>): Boolean = items.singleOrNull()?.let(::keepsCurrentQueue) == true
 
         // Only the initial setMediaItems transition owns the requested position. Later
         // visits to this episode should still use the listener's saved progress.
@@ -826,6 +872,7 @@ class CarLibrary(
         internal const val BOOKS = "books"
         internal const val BOOK_CONTINUE = "book-continue"
         internal const val BOOK_PAGE = "car-book:"
+        private const val BOOK_CHAPTER_PAGE = "car-book-page:"
         internal const val DOWNLOAD_PLAYLISTS = "downloads-playlists"
         internal const val DOWNLOAD_ALBUMS = "downloads-albums"
         internal const val DOWNLOAD_ARTISTS = "downloads-artists"

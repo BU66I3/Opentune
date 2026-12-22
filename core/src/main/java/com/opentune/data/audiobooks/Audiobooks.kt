@@ -44,15 +44,57 @@ object Audiobooks {
         val author: String,
         val lastChapterId: String? = null,
         val finished: Boolean = false,
-    )
-
-    private val lastChapters = object : LinkedHashMap<String, String>(16, .75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > MAX_BOOKS
+        val chapterEnded: Boolean = false,
+        val chapterDurationMs: Long = 0L,
+    ) {
+        fun positionFor(chapterId: String, minMs: Long = 0): Long? = positionMs.takeIf {
+            this.chapterId == chapterId && !finished && !chapterEnded &&
+                it > minMs && (chapterDurationMs <= 0 || it < chapterDurationMs)
+        }
     }
 
-    internal fun rememberChapters(bookId: String, chapters: List<Chapter>) {
-        chapters.lastOrNull()?.let { last -> synchronized(lastChapters) { lastChapters[bookId] = last.id } }
+    private val chapterOrder = object : LinkedHashMap<String, List<String>>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean = size > MAX_BOOKS
     }
+
+    internal fun rememberChapters(bookId: String, chapters: List<Chapter>) = synchronized(chapterOrder) {
+        if (chapters.isEmpty()) return@synchronized
+        chapterOrder[bookId] = chapters.sortedWith(compareBy<Chapter> { it.number }.thenBy { it.id }).map { it.id }.distinct()
+        val order = JSONArray()
+        for ((id, ids) in chapterOrder) order.put(JSONObject().put("book", id).put("chapters", JSONArray(ids)))
+        prefs?.edit()?.putString("chapter-order", order.toString())?.apply()
+        Unit
+    }
+
+    internal fun orderChapters(bookId: String, ids: List<String>): List<String> {
+        val known = synchronized(chapterOrder) { chapterOrder[bookId] }.orEmpty()
+        val available = ids.toSet()
+        val ranked = known.filter { it in available }
+        // Older downloads may never have opened the book page. Sort the filename
+        // naturally in that case, so the tenth chapter follows the ninth.
+        val unknown = (available - ranked.toSet()).associateWith { id ->
+            filenameParts.findAll(id.substringAfterLast('/').lowercase(java.util.Locale.ROOT)).map { it.value }.toList()
+        }
+        val remaining = unknown.keys.sortedWith { a, b ->
+            val left = unknown.getValue(a)
+            val right = unknown.getValue(b)
+            var order = 0
+            for (index in 0 until minOf(left.size, right.size)) {
+                val first = left[index]
+                val second = right[index]
+                order = if (first.first() in '0'..'9' && second.first() in '0'..'9') {
+                    val n = first.trimStart('0')
+                    val m = second.trimStart('0')
+                    n.length.compareTo(m.length).takeIf { it != 0 } ?: n.compareTo(m)
+                } else first.compareTo(second)
+                if (order != 0) break
+            }
+            order.takeIf { it != 0 } ?: left.size.compareTo(right.size).takeIf { it != 0 } ?: a.compareTo(b)
+        }
+        return ranked + remaining
+    }
+
+    private val filenameParts = Regex("[0-9]+|[^0-9]+")
 
     private var prefs: android.content.SharedPreferences? = null
     private val _progress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Progress>>(emptyMap())
@@ -61,6 +103,17 @@ object Audiobooks {
     fun init(context: android.content.Context) {
         val p = context.getSharedPreferences("audiobooks", android.content.Context.MODE_PRIVATE)
         prefs = p
+        synchronized(chapterOrder) {
+            chapterOrder.clear()
+            runCatching {
+                val saved = JSONArray(p.getString("chapter-order", "[]"))
+                for (i in 0 until saved.length()) {
+                    val row = saved.getJSONObject(i)
+                    val chapters = row.getJSONArray("chapters")
+                    chapterOrder[row.getString("book")] = (0 until chapters.length()).map(chapters::getString)
+                }
+            }
+        }
         _progress.value = runCatching {
             val arr = JSONArray(p.getString("progress", "[]"))
             (0 until arr.length()).map { arr.getJSONObject(it) }.associate { o ->
@@ -69,33 +122,46 @@ object Audiobooks {
                     book, o.getString("chapter"), o.getLong("pos"), o.getLong("at"),
                     o.optString("title"), o.optString("author"),
                     o.optString("lastChapter").takeIf { it.isNotEmpty() }, o.optBoolean("finished"),
+                    o.optBoolean("chapterEnded"), o.optLong("chapterDuration"),
                 )
             }
         }.getOrDefault(emptyMap())
     }
 
     /** Remembers where [chapterId] is up to, from the player as it plays. */
-    fun save(chapterId: String, positionMs: Long, title: String, author: String, reachedEnd: Boolean = false) {
+    fun save(
+        chapterId: String,
+        positionMs: Long,
+        title: String,
+        author: String,
+        reachedEnd: Boolean = false,
+        durationMs: Long = 0L,
+    ) {
         val book = bookOf(chapterId)
         val known = _progress.value[book]
-        val last = synchronized(lastChapters) { lastChapters[book] } ?: known?.lastChapterId
-        val finished = chapterId == last && (reachedEnd || (known?.finished == true && positionMs >= known.positionMs))
+        val previous = known?.takeIf { it.chapterId == chapterId }
+        val last = synchronized(chapterOrder) { chapterOrder[book]?.lastOrNull() } ?: known?.lastChapterId
+        val duration = durationMs.takeIf { it > 0 } ?: previous?.chapterDurationMs ?: 0L
+        val ended = reachedEnd || (duration > 0 && positionMs >= duration) ||
+            (previous?.chapterEnded == true && positionMs >= previous.positionMs)
         val progress = Progress(book, chapterId, positionMs, System.currentTimeMillis(), known?.title ?: title,
-            known?.author ?: author, lastChapterId = last, finished = finished)
+            known?.author ?: author, lastChapterId = last, finished = chapterId == last && ended,
+            chapterEnded = ended, chapterDurationMs = duration)
         _progress.value = (_progress.value + (book to progress)).values.sortedByDescending { it.updatedAt }
             .take(MAX_BOOKS).associateBy { it.bookId }
         val arr = JSONArray()
         _progress.value.values.forEach { p ->
             arr.put(JSONObject().put("book", p.bookId).put("chapter", p.chapterId).put("pos", p.positionMs)
                 .put("at", p.updatedAt).put("title", p.title).put("author", p.author)
-                .put("lastChapter", p.lastChapterId).put("finished", p.finished))
+                .put("lastChapter", p.lastChapterId).put("finished", p.finished)
+                .put("chapterEnded", p.chapterEnded).put("chapterDuration", p.chapterDurationMs))
         }
         prefs?.edit()?.putString("progress", arr.toString())?.apply()
     }
 
     /** Where to pick [chapterId] up, when it's the chapter its book was left in. */
     fun resumeAt(chapterId: String): Long? =
-        _progress.value[bookOf(chapterId)]?.takeIf { it.chapterId == chapterId && it.positionMs > RESUME_MIN_MS }?.positionMs
+        _progress.value[bookOf(chapterId)]?.positionFor(chapterId, minMs = RESUME_MIN_MS)
 
     /** Books started, most recent first. */
     fun inProgress(): List<Progress> = _progress.value.values.sortedByDescending { it.updatedAt }
