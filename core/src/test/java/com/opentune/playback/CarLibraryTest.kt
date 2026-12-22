@@ -790,6 +790,28 @@ class CarLibraryTest {
     }
 
     @Test
+    fun savedShortcutLoadsItsAccountShelfEvenWithALocalQueue() = runBlocking {
+        val browser = CarLibrary(context) { QueueStore.Saved(songs.map(SongRef::of), 0, 0L) }
+        browser.online = { true }
+        browser.loadHome = { listOf(com.opentune.data.model.HomeShelf("Speed dial",
+            listOf(ShelfItem("From account", "Artist", null, "savedTrack", null)), personal = true)) }
+        val row = MediaItem.Builder().setMediaId("home:shortcuts:0|savedTrack").build()
+        val item = browser.resolve(listOf(row), 0, 0L).mediaItems.single()
+        assertEquals("From account", item.mediaMetadata.title)
+    }
+
+    @Test
+    fun savedRecentChapterKeepsItsBookWhenProgressMovedOn() = runBlocking {
+        Audiobooks.init(context)
+        Audiobooks.save("book:moved/2", 30_000, "Moved", "Reader")
+        val old = MediaItem.Builder().setMediaId("recent|book:moved/1").build()
+        val item = car.resolve(listOf(old), 0, 0L).mediaItems.single()
+        assertEquals("book:moved/1", item.mediaId)
+        assertEquals("Moved", item.mediaMetadata.albumTitle)
+        assertEquals("Reader", item.mediaMetadata.artist)
+    }
+
+    @Test
     fun explicitSongsAreFilteredFromHistoryShortcutsMixesAndLiked() = runBlocking {
         History.init(context)
         val explicit = songs.first().copy(isExplicit = true)

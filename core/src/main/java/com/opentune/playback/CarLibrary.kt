@@ -267,7 +267,7 @@ class CarLibrary(
             parentId == PODCAST_CONTINUE -> episodes(PODCAST_CONTINUE, carryOn(), CONTINUE_TITLE)
             parentId == PODCAST_NEW -> episodes(PODCAST_NEW, newest(emptyList()), NEW_TITLE)
             parentId.startsWith(PODCAST_SHOW) -> showItems(parentId, requestedId)
-            parentId == HOME -> homeItems()
+            parentId == HOME -> homeItems(requestedId)
             parentId == RECENT -> recentItems()
             parentId == LIBRARY -> libraryItems(limit)
             parentId == PLAYLISTS -> playlists()
@@ -298,12 +298,12 @@ class CarLibrary(
 
     suspend fun search(query: String, browser: MediaSession.ControllerInfo): List<MediaItem> {
         val results = ContentFilter.results(MusicRepository.search(query, SearchFilter.ALL), hideExplicit())
-        val tracks = filtered(results.mapNotNull(::songOf))
-        listed[SEARCH] = tracks
+        val tracks = filtered(results.mapNotNull(::songOf)).toSet()
+        listed[SEARCH] = tracks.toList()
         val items = results.mapNotNull { result ->
             when (result) {
-                is SearchResult.TopTrack -> song(SEARCH, result.song)
-                is SearchResult.Track -> song(SEARCH, result.song)
+                is SearchResult.TopTrack -> result.song.takeIf { it in tracks }?.let { song(SEARCH, it) }
+                is SearchResult.Track -> result.song.takeIf { it in tracks }?.let { song(SEARCH, it) }
                 is SearchResult.Browse -> browseFolder(result.item.browseId, result.item.title, result.item.subtitle, result.item.thumbnailUrl, null)
             }
         }.take(MAX_SONGS)
@@ -360,7 +360,9 @@ class CarLibrary(
             // Rebuild downloaded rows from storage even if the car opened this page earlier.
             // A finished download can have been removed since the row was displayed.
             val songs = parent?.let {
-                if (download || (online() && it in fallbackPages && Downloads.fileFor(videoId) == null) || listed[it]?.none { song -> song.videoId == videoId } != false) {
+                val retry = online() && it in fallbackPages
+                val missing = listed[it]?.none { song -> song.videoId == videoId } != false
+                if (download || retry || missing) {
                     val target = shelfOwner(it)
                     loadOr(emptyList()) { children(target, null, requestedId = videoId) }
                 }
@@ -450,8 +452,10 @@ class CarLibrary(
                 explicit = true, download = true)
         }
         val stored = Audiobooks.savedOrder(bookId)
+        val previous = collectionPages[BOOK_PAGE + Uri.encode(bookId)]?.previous().orEmpty()
         val chapters = if (initial.chapterEnded && initial.chapterId in stored) {
-            stored.map { bookSong(initial).copy(videoId = it) }
+            val byId = (previous + local).associateBy { it.videoId }
+            stored.map { byId[it] ?: bookSong(initial).copy(videoId = it) }
         } else loadOr(emptyList()) { bookChapters(bookId, Audiobooks.nextChapter(initial) ?: initial.chapterId) }
         // Re-read after the network request. The listener may have moved to a new chapter.
         val saved = Audiobooks.progress.value[bookId] ?: return null
@@ -462,9 +466,9 @@ class CarLibrary(
         if (index != null) return queue(chapters, index, saved.positionFor(chapters[index].videoId) ?: 0L, explicit = true)
         if (saved.chapterEnded) {
             val catalogue = Audiobooks.savedOrder(bookId)
-            if (catalogue.lastOrNull() == saved.chapterId) {
+            if (chapters.isNotEmpty() && catalogue.lastOrNull() == saved.chapterId) {
                 Audiobooks.save(saved.chapterId, saved.positionMs, saved.title, saved.author, reachedEnd = true)
-                return queue(catalogue.map { bookSong(saved).copy(videoId = it) }, 0, 0L, explicit = true)
+                return queue(chapters, 0, 0L, explicit = true)
             }
             throw java.io.IOException("Next chapter unavailable")
         }
@@ -474,7 +478,7 @@ class CarLibrary(
     private fun bookPosition(id: String, requested: Long): Long =
         if (requested > 0) requested else Audiobooks.progress.value[Audiobooks.bookOf(id)]?.positionFor(id) ?: requested
 
-    /** A queue item for anything a controller sends: the app's own, or a browsed song. */
+    /** Rebuild the shelf from its owning page when the car retains a playable ID. */
     private fun shelfOwner(parent: String): String = when {
         parent.startsWith(HOME_SHELF) -> HOME
         parent.startsWith("$RELEASES:") -> RELEASES
@@ -483,10 +487,13 @@ class CarLibrary(
         else -> parent
     }
 
-    private fun recentSong(id: String): Song? =
-        Podcasts.progress.value[id]?.episode?.toSong()
-            ?: Audiobooks.progress.value.values.firstOrNull { it.chapterId == id }?.let(::bookSong)
-            ?: History.records.value.firstOrNull { it.videoId == id }?.toSong()
+    private fun recentSong(id: String): Song? {
+        Podcasts.progress.value[id]?.episode?.let { return it.toSong() }
+        val history = History.records.value.firstOrNull { it.videoId == id }?.toSong()
+        if (!Audiobooks.isChapter(id)) return history
+        val book = Audiobooks.progress.value[Audiobooks.bookOf(id)] ?: return history
+        return (history ?: bookSong(book)).copy(videoId = id, albumName = book.title, artist = book.author)
+    }
 
     fun toQueueItem(item: MediaItem): MediaItem {
         val (parent, videoId) = split(item.mediaId) ?: (null to item.mediaId)
@@ -494,7 +501,9 @@ class CarLibrary(
         val local = if (downloaded || !online()) Downloads.fileFor(videoId) else null
         if (downloaded && local == null) throw UnsupportedOperationException("This download is no longer on the phone")
         if (parent == null) return item.buildUpon().setUri(local?.let(Uri::fromFile) ?: trackUri(videoId)).build()
-        val known = listed[parent]?.firstOrNull { it.videoId == videoId } ?: Downloads.entries.value[videoId]?.song?.toSong()
+        val known = listed[parent]?.firstOrNull { it.videoId == videoId }
+            ?: Downloads.entries.value[videoId]?.song?.toSong()
+            ?: if (parent == RECENT || parent.startsWith(HOME_SHELF)) recentSong(videoId) else null
         val song = known ?: Song(
             videoId = videoId,
             title = item.mediaMetadata.title?.toString().orEmpty(),
@@ -557,16 +566,22 @@ class CarLibrary(
     internal fun mergeHome(first: List<HomeShelf>, more: List<HomeShelf>) =
         (first + more).distinctBy { it.title.lowercase() to it.subtitle.lowercase() }
 
-    private suspend fun homeItems(): List<MediaItem> {
+    private suspend fun homeItems(requestedId: String?): List<MediaItem> {
         val resume = homeResumeItems()
         val records = LibraryStore.hidden.value.records(History.records.value)
-        val local = SpeedDial.fromHistory(records, collections = ListenedCollections.plays.value)
+        val local = SpeedDial.fromHistory(records, collections = ListenedCollections.plays.value).filter(::availableItem)
         val savedMixes = mixes()
         val seed = MusicRepository.homeSeedSnapshot.value.orEmpty()
         val more = MusicRepository.homeMore.value
         val hasLocal = resume.isNotEmpty() || local.isNotEmpty() || savedMixes.isNotEmpty() ||
             seed.isNotEmpty() || more.isNotEmpty()
-        val first = home.rows(hasLocal).ifEmpty { seed }
+        // A saved shortcut may be an account suggestion missing from this phone.
+        // A resume tile or local mix alone cannot supply its title after a restart.
+        val needsRemote = requestedId != null && Downloads.fileFor(requestedId) == null &&
+            local.none { it.videoId == requestedId } && (seed + more).none { shelf ->
+                shelf.items.any { it.videoId == requestedId }
+            }
+        val first = home.rows(hasLocal && !needsRemote).ifEmpty { seed }
         val shelves = LibraryStore.hidden.value.shelves(ContentFilter.shelves(mergeHome(first, more), hideExplicit()))
         val personal = shelves.firstOrNull { SpeedDial.isSpeedDial(it.title) }
             ?: shelves.firstOrNull { it.personal }
