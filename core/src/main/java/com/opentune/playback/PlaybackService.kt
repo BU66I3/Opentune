@@ -1911,23 +1911,48 @@ class PlaybackService : MediaLibraryService() {
         return handled
     }
 
+    private var buttonSession: MediaSession? = null
+    private var sharedButtons: List<CommandButton>? = null
+    private val controllerButtons = mutableMapOf<MediaSession.ControllerInfo, Pair<Boolean, List<CommandButton>>>()
+    private var lastRemoteButtons: Pair<MediaSession, List<CommandButton>>? = null
+
     private fun refreshButtons(excluding: MediaSession.ControllerInfo? = null) {
         mediaSession?.let { session ->
+            if (buttonSession !== session) {
+                buttonSession = session
+                controllerButtons.clear()
+                sharedButtons = null
+            }
             val legacyCar = hasLegacyCar(session, excluding)
-            // Keep the default layout for phones and other non-car controllers.
-            // Legacy projection still needs the shared notification controller below.
-            session.setMediaButtonPreferences(mediaButtons(false))
-            session.connectedControllers.filter { it != excluding }.forEach { controller ->
+            val shared = mediaButtons(legacyCar)
+            val changed = shared != sharedButtons
+            if (changed) {
+                sharedButtons = shared
+                session.setMediaButtonPreferences(shared)
+            }
+            val connected = session.connectedControllers.filter { it != excluding }
+            controllerButtons.keys.retainAll(connected.toSet())
+            connected.forEach { controller ->
                 if (isCarController(session, controller) || session.isMediaNotificationController(controller)) {
-                    val carControls = hasCarControls(session, controller, legacyCar)
-                    // Slot preferences change what the car draws. Keep transport commands for
-                    // the wheel, voice controls and controllers that do not render these buttons.
-                    session.setAvailableCommands(controller, sessionCommands(carControls), MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
-                    session.setMediaButtonPreferences(controller, mediaButtons(carControls))
+                    val car = hasCarControls(session, controller, legacyCar)
+                    val buttons = if (car == legacyCar) shared else mediaButtons(car)
+                    val previous = controllerButtons.put(controller, car to buttons)
+                    if (previous?.first != car) {
+                        session.setAvailableCommands(controller, sessionCommands(car), MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS)
+                    }
+                    if (previous?.second != buttons || (changed && buttons != shared)) {
+                        session.setMediaButtonPreferences(controller, buttons)
+                    }
                 }
             }
         }
-        remoteSession?.setMediaButtonPreferences(remoteButtons(remotePlayer?.device))
+        remoteSession?.let { remote ->
+            val buttons = remoteButtons(remotePlayer?.device)
+            if (lastRemoteButtons != (remote to buttons)) {
+                lastRemoteButtons = remote to buttons
+                remote.setMediaButtonPreferences(buttons)
+            }
+        } ?: run { lastRemoteButtons = null }
         com.opentune.data.AppHooks.onPlayerChanged(this, mediaSession?.player)
     }
 
@@ -2359,7 +2384,7 @@ class PlaybackService : MediaLibraryService() {
         com.opentune.data.audiobooks.Audiobooks.save(
             id, positionMs.coerceAtLeast(0), metadata.albumTitle?.toString().orEmpty(),
             metadata.artist?.toString().orEmpty(), reachedEnd, durationMs,
-            queueChapters = if (reachedEnd) mediaSession?.player?.let { player ->
+            queueChapters = if (reachedEnd || (durationMs > 0 && positionMs >= durationMs)) mediaSession?.player?.let { player ->
                 (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
             }.orEmpty() else emptyList(),
         )

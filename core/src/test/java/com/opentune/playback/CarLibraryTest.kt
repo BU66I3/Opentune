@@ -143,7 +143,7 @@ class CarLibraryTest {
         override fun following() = shows
         override fun inProgress() = listOf(started)
         // The newest of the show is also the one under way; it's listed once, under Continue listening.
-        override suspend fun latest() = listOf(fresh, started)
+        override suspend fun latest(previous: List<PodcastEpisode>) = listOf(fresh, started)
         override suspend fun toTry() = listOf(PodcastShow("MPSPtry", "Try me"))
         override suspend fun episodesOf(browseId: String) = if (browseId == "MPSPshow") listOf(fresh, started) else emptyList()
     }
@@ -635,6 +635,100 @@ class CarLibraryTest {
             assertEquals(ids.last(), queue.mediaItems[queue.startIndex].mediaId)
             assertEquals("file", queue.mediaItems[queue.startIndex].localConfiguration?.uri?.scheme)
             assertEquals(0L, queue.startPositionMs)
+        }
+    }
+
+    @Test
+    fun timerAtDurationFinishesTheLastChapterWithoutAnEndedEvent() {
+        Audiobooks.init(context)
+        val ids = listOf("book:sleep/1", "book:sleep/2")
+        Audiobooks.save(ids.last(), 30_000, "Sleep", "Author", durationMs = 30_000, queueChapters = ids)
+        assertTrue(Audiobooks.progress.value.getValue("sleep").finished)
+    }
+
+    @Test
+    fun endedChapterUsesStoredOrderAndNewlyDiscoveredLastRestarts() = runBlocking {
+        Audiobooks.init(context)
+        val ids = (1..3).map { "book:end/$it.mp3" }
+        val chapters = ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, id, 30_000L) }
+        Audiobooks.save(ids.last(), 30_000, "Book", "Author", reachedEnd = true)
+        car.loadBook = { Audiobooks.BookPage(Audiobooks.Book("end", "Book", "Author"), null, null, chapters) }
+        fun tile(id: String) = MediaItem.Builder().setMediaId("book-continue|$id").build()
+        val restart = car.resolve(listOf(tile(ids.last())), 0, 0L)
+        assertTrue(Audiobooks.progress.value.getValue("end").finished)
+        assertEquals(ids.first(), restart.mediaItems[restart.startIndex].mediaId)
+        Audiobooks.save(ids.first(), 30_000, "Book", "Author", reachedEnd = true)
+        val cold = CarLibrary(context).apply {
+            online = { true }
+            loadBook = { throw IOException("Timeout") }
+        }
+        val next = cold.resolve(listOf(tile(ids.first())), 0, 0L)
+        assertEquals(ids, next.mediaItems.map { it.mediaId })
+        assertEquals(1, next.startIndex)
+    }
+
+    @Test
+    fun tappingAnAlreadyListedFallbackChapterRetriesTheBook() = runBlocking {
+        Audiobooks.init(context)
+        val ids = listOf("book:retry/1", "book:retry/2")
+        Audiobooks.save(ids.first(), 25_000, "Retry", "Reader")
+        val row = car.children(CarLibrary.BOOK_PAGE + "retry", null).single()
+        car.loadBook = { Audiobooks.BookPage(Audiobooks.Book("retry", "Retry", "Reader"), null, null,
+            ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, id, 50_000L) }) }
+        assertEquals(ids, car.resolve(listOf(row), 0, 0L).mediaItems.map { it.mediaId })
+    }
+
+    @Test
+    fun episodeRefreshKeepsFailedShowsAndReportsCompleteFailure() = runBlocking {
+        val fixed = FakePodcasts()
+        val source = object : PodcastSource {
+            var failAll = false
+            override fun following() = fixed.shows + PodcastShow("bad", "Offline")
+            override fun inProgress() = fixed.inProgress()
+            override suspend fun toTry() = fixed.toTry()
+            override suspend fun episodesOf(browseId: String): List<PodcastEpisode> {
+                if (failAll || browseId == "bad") throw IOException("Offline")
+                return listOf(fixed.fresh)
+            }
+        }
+        val old = fixed.started.copy(showBrowseId = "bad")
+        assertEquals(listOf(fixed.fresh, old), source.latest(listOf(old)))
+        source.failAll = true
+        assertTrue(runCatching { source.latest(listOf(old)) }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun mergedHomeOmitsDuplicateShelvesAndOldReleaseIdsRecoverTitles() = runBlocking {
+        val shelf = com.opentune.data.model.HomeShelf("Fresh", listOf(ShelfItem("Artist song", "Artist", null, "oldId", null)))
+        assertEquals(listOf(shelf), car.mergeHome(listOf(shelf), listOf(shelf)))
+        car.loadReleases = { listOf(shelf) }
+        val row = MediaItem.Builder().setMediaId("releases:0|oldId").build()
+        assertEquals("Artist song", car.resolve(listOf(row), 0, 0L).mediaItems.single().mediaMetadata.title)
+        val fake = FakePodcasts()
+        Podcasts.starting(fake.started)
+        val recent = MediaItem.Builder().setMediaId("recent|epStarted01").build()
+        assertEquals("Part one", car.resolve(listOf(recent), 0, 0L).mediaItems.single().mediaMetadata.title)
+    }
+
+    @Test
+    fun explicitSongsAreFilteredFromHistoryShortcutsMixesAndLiked() = runBlocking {
+        History.init(context)
+        val explicit = songs.first().copy(isExplicit = true)
+        LibraryStore.setLiked(explicit, false)
+        LibraryStore.setLiked(explicit, true)
+        History.record(explicit, 90_000)
+        val daily = com.opentune.data.history.DailyMixes
+        val before = daily.latest
+        try {
+            daily.publish(listOf(com.opentune.data.history.DailyMixes.Mix("test", "Test", "", listOf(explicit, songs[1]))))
+            car.hideExplicit = { true }
+            for (parent in listOf(CarLibrary.RECENT, CarLibrary.HOME, "mix:test", CarLibrary.LIKED)) {
+                assertTrue(car.children(parent, null).none { it.mediaId.endsWith(explicit.videoId) })
+            }
+            car.hideExplicit = { false }
+            assertTrue(car.children(CarLibrary.RECENT, null).any { it.mediaId.endsWith(explicit.videoId) })
+        } finally {
+            daily.publish(before)
         }
     }
 

@@ -74,6 +74,9 @@ object Audiobooks {
         Unit
     }
 
+    internal fun savedOrder(bookId: String): List<String> =
+        synchronized(chapterOrder) { chapterOrder[bookId] }.orEmpty()
+
     internal fun nextChapter(progress: Progress): String? {
         if (!progress.chapterEnded || progress.finished) return null
         val ids = synchronized(chapterOrder) { chapterOrder[progress.bookId] } ?: return null
@@ -155,11 +158,11 @@ object Audiobooks {
         val book = bookOf(chapterId)
         val known = _progress.value[book]
         val previous = known?.takeIf { it.chapterId == chapterId }
-        val last = synchronized(chapterOrder) { chapterOrder[book]?.lastOrNull() } ?: known?.lastChapterId
-            ?: if (reachedEnd) inferredLastChapter(book, chapterId, queueChapters) else null
         val duration = durationMs.takeIf { it > 0 } ?: previous?.chapterDurationMs ?: 0L
         val ended = reachedEnd || (duration > 0 && positionMs >= duration) ||
             (previous?.chapterEnded == true && positionMs >= previous.positionMs)
+        val last = synchronized(chapterOrder) { chapterOrder[book]?.lastOrNull() } ?: known?.lastChapterId
+            ?: if (ended) inferredLastChapter(book, chapterId, queueChapters) else null
         val progress = Progress(book, chapterId, positionMs, System.currentTimeMillis(), known?.title ?: title,
             known?.author ?: author, lastChapterId = last, finished = chapterId == last && ended,
             chapterEnded = ended, chapterDurationMs = duration)

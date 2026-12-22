@@ -13,6 +13,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaSession
 import com.opentune.data.DebugLog as Log
+import com.opentune.data.ContentFilter
 import com.opentune.data.MusicRepository
 import com.opentune.data.account.AccountStore
 import com.opentune.data.audiobooks.Audiobooks
@@ -85,6 +86,10 @@ class CarLibrary(
     /** Episodes handed out, so a tapped one is remembered as started and resumes where it was left. */
     private val episodes = ConcurrentHashMap<String, com.opentune.data.podcasts.PodcastEpisode>()
 
+    internal var hideExplicit: () -> Boolean = { ContentFilter.hideExplicit }
+    private fun filtered(rows: List<Song>) = ContentFilter.songs(rows, hideExplicit())
+    private val fallbackPages = ConcurrentHashMap.newKeySet<String>()
+
     internal var online: () -> Boolean = AppSettings::isOnline
     internal var loadBook: suspend (String) -> Audiobooks.BookPage = { Audiobooks.book(it, BOOK_TIMEOUT_MS) }
     internal var loadPopular: suspend () -> List<Audiobooks.Book> = { Audiobooks.popular(timeoutMs = BOOK_TIMEOUT_MS) }
@@ -98,6 +103,8 @@ class CarLibrary(
         @Volatile private var saved: CachedRows<T>? = null
 
         private fun cached() = saved?.takeIf { it.owner == LibraryCache.owner() }
+
+        fun previous(): List<T> = cached()?.rows.orEmpty()
 
         private fun fresh() = cached()?.takeIf { System.currentTimeMillis() - it.time < BROWSE_FRESH_MS }?.rows
 
@@ -133,7 +140,8 @@ class CarLibrary(
     private val moods = BrowseCache(MOODS) { loadMoods() }
     private val moodPages = ConcurrentHashMap<String, List<HomeShelf>>()
     private val stations = BrowseCache(RADIO) { Radio.popular() }
-    private val latestEpisodes = BrowseCache(PODCAST_NEW) { podcasts.latest() }
+    private val latestEpisodes: BrowseCache<PodcastEpisode> = BrowseCache(PODCAST_NEW) { loadEpisodes() }
+    private suspend fun loadEpisodes() = podcasts.latest(latestEpisodes.previous())
     private val suggestions = BrowseCache(PODCASTS) { podcasts.toTry() }
     private val refreshPlaylists = Mutex()
     private val collectionPages = ConcurrentHashMap<String, BrowseCache<Song>>()
@@ -143,7 +151,8 @@ class CarLibrary(
     // A saved ID can refer to a row missing from a partial download. Only wait for
     // a cold network load when the requested item cannot be served locally.
     private inline fun <T> canList(local: List<T>, requestedId: String?, id: (T) -> String) =
-        local.isNotEmpty() && (requestedId == null || !online() || local.any { id(it) == requestedId })
+        local.isNotEmpty() && (requestedId == null || !online() ||
+            (Downloads.fileFor(requestedId) != null && local.any { id(it) == requestedId }))
 
     private suspend fun <T> pageRows(
         parent: String,
@@ -152,12 +161,17 @@ class CarLibrary(
         load: suspend () -> List<T>,
     ): List<T> {
         if (!online()) {
-            if (hasLocal) return emptyList()
+            if (hasLocal) {
+                fallbackPages.add(parent)
+                return emptyList()
+            }
             throw java.io.IOException("Page unavailable offline")
         }
         if (cache.size >= MAX_SONGS && !cache.containsKey(parent)) cache.clear()
         val page = cache.getOrPut(parent) { BrowseCache(parent, load) }
-        return page.rows(hasLocal)
+        val rows = page.rows(hasLocal)
+        if (rows.isEmpty() && hasLocal) fallbackPages.add(parent) else fallbackPages.remove(parent)
+        return rows
     }
 
     /** The podcast library; tests can substitute a local source. */
@@ -281,8 +295,8 @@ class CarLibrary(
     }
 
     suspend fun search(query: String, browser: MediaSession.ControllerInfo): List<MediaItem> {
-        val results = MusicRepository.search(query, SearchFilter.ALL)
-        val tracks = results.mapNotNull(::songOf)
+        val results = ContentFilter.results(MusicRepository.search(query, SearchFilter.ALL), hideExplicit())
+        val tracks = filtered(results.mapNotNull(::songOf))
         listed[SEARCH] = tracks
         val items = results.mapNotNull { result ->
             when (result) {
@@ -325,6 +339,16 @@ class CarLibrary(
             if (parent == BOOK_CONTINUE && Audiobooks.isChapter(videoId)) {
                 continueBook(Audiobooks.bookOf(videoId))?.let { return it }
             }
+            if (parent == RECENT) {
+                recentSong(videoId)?.let { track ->
+                    val position = when {
+                        Audiobooks.isChapter(videoId) -> bookPosition(videoId, startPositionMs)
+                        isPodcast(track) -> episodePosition(videoId, startPositionMs)
+                        else -> startPositionMs
+                    }
+                    return queue(listOf(track), 0, position, explicit = startPositionMs > 0)
+                }
+            }
             if (parent?.startsWith(PODCAST_PREFIX) == true) {
                 Podcasts.progress.value[videoId]?.episode?.let { episode ->
                     val position = episodePosition(videoId, startPositionMs)
@@ -334,8 +358,9 @@ class CarLibrary(
             // Rebuild downloaded rows from storage even if the car opened this page earlier.
             // A finished download can have been removed since the row was displayed.
             val songs = parent?.let {
-                if (download || listed[it]?.none { song -> song.videoId == videoId } != false) {
-                    loadOr(emptyList()) { children(it, null, requestedId = videoId) }
+                if (download || (online() && it in fallbackPages && Downloads.fileFor(videoId) == null) || listed[it]?.none { song -> song.videoId == videoId } != false) {
+                    val target = shelfOwner(it)
+                    loadOr(emptyList()) { children(target, null, requestedId = videoId) }
                 }
                 listed[it]
             }
@@ -393,6 +418,7 @@ class CarLibrary(
     ): MediaSession.MediaItemsWithStartPosition {
         val useLocal = download || !online()
         val items = songs.mapIndexedNotNull { index, song ->
+            if (hideExplicit() && song.isExplicit == true) return@mapIndexedNotNull null
             val file = if (useLocal) Downloads.fileFor(song.videoId) else null
             if (download && file == null) return@mapIndexedNotNull null
             val item = song.toMediaItem().buildUpon().apply {
@@ -421,7 +447,10 @@ class CarLibrary(
             return queue(local, localIndex, initial.positionFor(local[localIndex].videoId) ?: 0L,
                 explicit = true, download = true)
         }
-        val chapters = loadOr(emptyList()) { bookChapters(bookId, Audiobooks.nextChapter(initial) ?: initial.chapterId) }
+        val stored = Audiobooks.savedOrder(bookId)
+        val chapters = if (initial.chapterEnded && initial.chapterId in stored) {
+            stored.map { bookSong(initial).copy(videoId = it) }
+        } else loadOr(emptyList()) { bookChapters(bookId, Audiobooks.nextChapter(initial) ?: initial.chapterId) }
         // Re-read after the network request. The listener may have moved to a new chapter.
         val saved = Audiobooks.progress.value[bookId] ?: return null
         if (saved.finished && chapters.isNotEmpty()) return queue(chapters, 0, 0L, explicit = true)
@@ -429,7 +458,14 @@ class CarLibrary(
         val index = if (expected != null) chapters.indexOfFirst { it.videoId == expected }.takeIf { it >= 0 }
             else saved.resumeIndex(chapters.map(Song::videoId))
         if (index != null) return queue(chapters, index, saved.positionFor(chapters[index].videoId) ?: 0L, explicit = true)
-        if (saved.chapterEnded) throw java.io.IOException("Next chapter unavailable")
+        if (saved.chapterEnded) {
+            val catalogue = Audiobooks.savedOrder(bookId)
+            if (catalogue.lastOrNull() == saved.chapterId) {
+                Audiobooks.save(saved.chapterId, saved.positionMs, saved.title, saved.author, reachedEnd = true)
+                return queue(catalogue.map { bookSong(saved).copy(videoId = it) }, 0, 0L, explicit = true)
+            }
+            throw java.io.IOException("Next chapter unavailable")
+        }
         return queue(listOf(bookSong(saved)), 0, saved.positionFor(saved.chapterId) ?: 0L, explicit = true)
     }
 
@@ -437,6 +473,19 @@ class CarLibrary(
         if (requested > 0) requested else Audiobooks.progress.value[Audiobooks.bookOf(id)]?.positionFor(id) ?: requested
 
     /** A queue item for anything a controller sends: the app's own, or a browsed song. */
+    private fun shelfOwner(parent: String): String = when {
+        parent.startsWith(HOME_SHELF) -> HOME
+        parent.startsWith("$RELEASES:") -> RELEASES
+        parent.startsWith(MOOD) && parent.substringAfterLast(':').toIntOrNull() != null ->
+            parent.substringBeforeLast(':')
+        else -> parent
+    }
+
+    private fun recentSong(id: String): Song? =
+        Podcasts.progress.value[id]?.episode?.toSong()
+            ?: Audiobooks.progress.value.values.firstOrNull { it.chapterId == id }?.let(::bookSong)
+            ?: History.records.value.firstOrNull { it.videoId == id }?.toSong()
+
     fun toQueueItem(item: MediaItem): MediaItem {
         val (parent, videoId) = split(item.mediaId) ?: (null to item.mediaId)
         val downloaded = parent != null && (parent == DOWNLOADS || isDownloadNode(parent))
@@ -450,6 +499,7 @@ class CarLibrary(
             artist = item.mediaMetadata.artist?.toString().orEmpty(),
             thumbnailUrl = null,
         )
+        if (hideExplicit() && song.isExplicit == true) throw UnsupportedOperationException("Explicit item hidden")
         val queued = song.toMediaItem()
         return if (local != null) queued.buildUpon().setUri(Uri.fromFile(local)).build() else queued
     }
@@ -457,27 +507,27 @@ class CarLibrary(
     private suspend fun voice(query: String): MediaSession.MediaItemsWithStartPosition {
         val songs = if (query.isBlank()) {
             // "Play music": what was played lately, or the liked songs.
-            History.recents(History.records.value, MAX_SONGS).ifEmpty { LibraryStore.liked.value.map { it.toSong() } }.shuffled()
+            filtered(History.recents(History.records.value, MAX_SONGS)).ifEmpty { filtered(LibraryStore.liked.value.map { it.toSong() }) }.shuffled()
         } else {
             // The mixed search leads with YouTube's best match; songs only if it has none.
-            MusicRepository.search(query, SearchFilter.ALL).firstNotNullOfOrNull(::songOf)?.let(::listOf)
-                ?: MusicRepository.search(query, SearchFilter.SONGS).mapNotNull(::songOf).take(1)
+            filtered(MusicRepository.search(query, SearchFilter.ALL).mapNotNull(::songOf)).firstOrNull()?.let(::listOf)
+                ?: filtered(MusicRepository.search(query, SearchFilter.SONGS).mapNotNull(::songOf)).take(1)
         }
         Log.d(TAG, "voice request \"$query\": ${songs.size} song(s)")
-        return MediaSession.MediaItemsWithStartPosition(songs.map { it.toMediaItem() }, 0, 0L)
+        return MediaSession.MediaItemsWithStartPosition(filtered(songs).map { it.toMediaItem() }, 0, 0L)
     }
 
     private fun playable(id: String): Boolean =
         online() || LocalMusic.isLocal(id) || Downloads.fileFor(id) != null
 
-    private fun available(songs: List<Song>): List<Song> = if (online()) songs else songs.filter { playable(it.videoId) }
+    private fun available(songs: List<Song>): List<Song> = filtered(songs).filter { playable(it.videoId) }
 
     private fun availableCollection(id: String): Boolean =
         online() || DownloadedLists.get(id)?.songIds?.any(::playable) == true ||
             LibraryCache.peek(id)?.collection?.songs?.any { playable(it.videoId) } == true
 
     private fun availableItem(item: ShelfItem): Boolean =
-        item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true)
+        !(hideExplicit() && item.explicit) && (item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true))
 
     private fun mixes(): List<DailyMixes.Mix> {
         val saved = DailyMixes.latest + MixSnapshots.mixes(MixSnapshots.GENRES).value +
@@ -487,6 +537,9 @@ class CarLibrary(
             if (tracks.isEmpty()) null else mix.copy(songs = tracks)
         }
     }
+
+    internal fun mergeHome(first: List<HomeShelf>, more: List<HomeShelf>) =
+        (first + more).distinctBy { it.title.lowercase() to it.subtitle.lowercase() }
 
     private suspend fun homeItems(): List<MediaItem> {
         val resume = homeResumeItems()
@@ -498,7 +551,7 @@ class CarLibrary(
         val hasLocal = resume.isNotEmpty() || local.isNotEmpty() || savedMixes.isNotEmpty() ||
             seed.isNotEmpty() || more.isNotEmpty()
         val first = home.rows(hasLocal).ifEmpty { seed }
-        val shelves = LibraryStore.hidden.value.shelves(com.opentune.data.ContentFilter.shelves(first + more))
+        val shelves = LibraryStore.hidden.value.shelves(ContentFilter.shelves(mergeHome(first, more), hideExplicit()))
         val personal = shelves.firstOrNull { SpeedDial.isSpeedDial(it.title) }
             ?: shelves.firstOrNull { it.personal }
         val shortcuts = SpeedDial.personalized(local, personal?.items.orEmpty())
@@ -532,7 +585,7 @@ class CarLibrary(
 
     private fun recentItems(): List<MediaItem> {
         val records = LibraryStore.hidden.value.records(History.records.value)
-        val recent = History.recents(records, MAX_SONGS).filter { isMusic(it) && playable(it.videoId) }
+        val recent = filtered(History.recents(records, MAX_SONGS)).filter { isMusic(it) && playable(it.videoId) }
         listed[RECENT] = recent
         val times = records.asSequence().distinctBy { it.videoId }.take(MAX_SONGS).associate { it.videoId to it.playedAt }
         val rows = mutableListOf<Pair<Long, MediaItem>>()
@@ -577,7 +630,7 @@ class CarLibrary(
     internal suspend fun homeResumeItems(): List<MediaItem> = buildList {
         loadSavedQueue()?.let { saved ->
             val ref = saved.songs.getOrNull(saved.index.coerceIn(0, saved.songs.lastIndex.coerceAtLeast(0)))
-            if (ref != null && playable(ref.videoId)) {
+            if (ref != null && filtered(listOf(ref.toSong())).isNotEmpty() && playable(ref.videoId)) {
                 val item = song("home-resume", ref.toSong(), fallbackIcon = AppIcons.PlayArrow)
                 add(item.buildUpon().setMediaId(RESUME_QUEUE).setMediaMetadata(item.mediaMetadata.buildUpon()
                     .setTitle(com.opentune.i18n.Tr.t("Resume playback"))
@@ -642,7 +695,7 @@ class CarLibrary(
                 }
                 cached
             } else MusicRepository.libraryPlaylists()
-            com.opentune.data.library.PlaylistLinks.unlinked(account, local).forEach { list ->
+            com.opentune.data.library.PlaylistLinks.unlinked(account, local).filterNot { hideExplicit() && it.explicit }.forEach { list ->
                 list.browseId?.let { add(browseFolder(it, list.title, list.subtitle, list.thumbnailUrl, null, fallbackIcon = icon)) }
             }
         }
@@ -686,8 +739,8 @@ class CarLibrary(
     private fun category(id: String, title: String, icon: Int): MediaItem =
         folder(id, title, fallbackIcon = icon, itemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_GRID_ITEM)
 
-    private fun downloadedFiles(): List<Song> = Downloads.doneNow().sortedByDescending { it.addedAt }
-        .filter { Downloads.fileFor(it.song.videoId) != null }.map { it.song.toSong() }
+    private fun downloadedFiles(): List<Song> = filtered(Downloads.doneNow().sortedByDescending { it.addedAt }
+        .filter { Downloads.fileFor(it.song.videoId) != null }.map { it.song.toSong() })
 
     private fun downloadedLists(type: BrowseType): List<MediaItem> = buildList {
         if (type == BrowseType.PLAYLIST) {
@@ -708,9 +761,9 @@ class CarLibrary(
         }
     }
 
-    private fun downloadedSongs(list: DownloadedLists.Saved?): List<Song> = list?.songIds.orEmpty().mapNotNull { id ->
+    private fun downloadedSongs(list: DownloadedLists.Saved?): List<Song> = filtered(list?.songIds.orEmpty().mapNotNull { id ->
         Downloads.entries.value[id]?.takeIf { Downloads.fileFor(id) != null }?.song?.toSong()
-    }
+    })
 
     private fun downloadedAlbums(): List<MediaItem> {
         val lists = downloadedLists(BrowseType.ALBUM)
@@ -847,6 +900,7 @@ class CarLibrary(
         val parent = BOOK_PAGE + Uri.encode(id)
         return pageRows(parent, collectionPages, canList(local, requestedId) { it.videoId }) {
             val page = loadBook(id)
+            if (Audiobooks.savedOrder(id).isEmpty()) Audiobooks.rememberChapters(id, page.chapters)
             page.chapters.map { it.toSong(page.book) }
         }.ifEmpty { local }
     }
@@ -964,7 +1018,7 @@ class CarLibrary(
         }.firstOrNull()
         if (page == null) return songs(parentId, local)
         val top = songs(parentId, page.songs.take(MAX_SONGS), group = "Top songs")
-        val more = page.sections.flatMap { section ->
+        val more = ContentFilter.shelves(page.sections, hideExplicit()).flatMap { section ->
             section.items.take(PER_SHELF).mapNotNull { item ->
                 item.browseId?.let { browseFolder(it, item.title, item.subtitle, item.thumbnailUrl, section.title) }
             }
@@ -1070,7 +1124,7 @@ class CarLibrary(
     }
 
     private fun ShelfItem.toSongOrNull(): Song? = videoId?.takeIf { browseId == null }?.let {
-        Song(videoId = it, title = title, artist = com.opentune.data.innertube.InnertubeParser.artistFromSubtitle(subtitle), thumbnailUrl = thumbnailUrl)
+        Song(videoId = it, title = title, artist = com.opentune.data.innertube.InnertubeParser.artistFromSubtitle(subtitle), thumbnailUrl = thumbnailUrl, isExplicit = explicit)
     }
 
     private fun songOf(result: SearchResult): Song? = when (result) {
