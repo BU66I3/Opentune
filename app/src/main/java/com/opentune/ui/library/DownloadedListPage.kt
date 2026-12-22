@@ -163,7 +163,8 @@ fun DownloadedListScreen(
     // The cover the page is coloured from and shows. Covers are kept on the phone as pages are
     // looked at (LibraryArtwork); with no connection and no kept copy of the list's own, the
     // downloaded songs' covers stand in, read from their files.
-    val localArt = remember(rows) { rows.filter { it.done }.mapNotNull { r -> Downloads.artFor(r.song.videoId)?.toURI()?.toString() }.distinct().take(4) }
+    val artKey = remember(rows) { rows.filter { it.done }.map { it.song.videoId } }
+    val localArt = remember(artKey) { artKey.mapNotNull { id -> Downloads.artFor(id)?.toURI()?.toString() }.distinct().take(4) }
     val cover = remember(saved?.thumbnailUrl, localArt) { pageCover(saved?.thumbnailUrl, localArt) }
     LaunchedEffect(saved?.id) {
         if (saved != null && AppSettings.isOnline()) LibraryArtwork.keep(listOf(saved.thumbnailUrl) + rows.map { it.song.thumbnailUrl }, opened = true)
@@ -173,19 +174,17 @@ fun DownloadedListScreen(
 
     val downloadMissing: () -> Unit = {
         var asked = 0
-        rows.forEach { r ->
-            when {
-                r.entry == null -> { Downloads.enqueue(context, r.song); asked++ }
-                r.entry.state == DownloadState.FAILED -> { Downloads.retry(context, r.song.videoId); asked++ }
-            }
-        }
+        val missing = rows.filter { it.entry == null }.map { it.song }
+        val failed = rows.filter { it.entry?.state == DownloadState.FAILED }.map { it.song.videoId }
+        if (missing.isNotEmpty()) { Downloads.enqueueAll(context, missing); asked += missing.size }
+        failed.forEach { Downloads.retry(context, it); asked++ }
         // Not even named on the phone any more: read from the list's page, when there's a connection.
         val unknown = saved?.songIds.orEmpty().filter { it !in entries && it !in known }
         if (unknown.isNotEmpty() && source == DownloadSource.ONLINE && AppSettings.isOnline()) {
             asked += unknown.size
             scope.launch {
                 val found = runCatching { MusicRepository.collection(id) }.getOrNull()?.songs.orEmpty().filter { it.videoId in unknown }
-                found.forEach { Downloads.enqueue(context, it) }
+                Downloads.enqueueAll(context, found)
             }
         }
         if (asked > 0) com.opentune.data.Pills.done(com.opentune.i18n.Tr.f("Downloading {0} songs", asked), context)
@@ -404,13 +403,13 @@ internal enum class DownloadSource {
 
 /**
  * The cover a downloaded list's page shows: its own while there's a connection or a copy of it
- * kept on the phone; otherwise null, and the page shows its downloaded songs' covers from their
+ * kept on the phone (the library's, or a downloaded song's own art for it); otherwise null, and the page shows its downloaded songs' covers from their
  * files instead ([localArt]).
  */
 private fun pageCover(url: String?, localArt: List<String>): String? {
     if (url.isNullOrBlank()) return null
     if (localArt.isEmpty() || AppSettings.isOnline()) return url
-    return url.takeIf { runCatching { LibraryArtwork.local(it) }.getOrNull() != null }
+    return url.takeIf { runCatching { LibraryArtwork.local(it) ?: com.opentune.data.download.Downloads.artForArtwork(it) }.getOrNull() != null }
 }
 
 /** [ids] of the list [id] named from what the phone has of it: the playlist made here, Liked, or its page as kept. */

@@ -47,6 +47,9 @@ val sharedFromCore = listOf(
     "com/opentune/data/history/SpeedDial.kt",
     "com/opentune/data/history/ListenedCollections.kt",
     "com/opentune/data/library/Hidden.kt",
+    // YouTube's own "made with AI" mark, which Innertube records while a song plays.
+    "com/opentune/data/library/AiMark.kt",
+    "com/opentune/data/library/AiShieldStore.kt",
     // The one reading of a song's and an act's name, which a play's key is built from.
     "com/opentune/data/library/SongNames.kt",
     "com/opentune/data/SavedFile.kt",
@@ -55,6 +58,7 @@ val sharedFromCore = listOf(
     "com/opentune/data/covers/ArtistSignatures.kt",
     // Lyrics from every source the phone asks, without the romanizer (Android's ICU).
     "com/opentune/data/lyrics/LyricsRepository.kt",
+    "com/opentune/data/lyrics/LyricsMemoryCache.kt",
     // Lyrics kept between launches, and the one-time tips (the dock's Search orb points one out).
     "com/opentune/data/lyrics/LyricsDisk.kt",
     "com/opentune/data/tips/Tips.kt",
@@ -93,6 +97,9 @@ val sharedFromCore = listOf(
     "com/opentune/data/together/VoiceFrames.kt",
     // Connect: encrypted device-to-device control and playback handoff over Nostr relays.
     "com/opentune/data/connect/ConnectGroup.kt",
+    // Invite links: the door a new device knocks at, and the keys it's let in with.
+    "com/opentune/data/connect/ConnectInvite.kt",
+    "com/opentune/data/account/WebShare.kt",
     "com/opentune/data/connect/ConnectMessages.kt",
     "com/opentune/data/connect/ConnectSession.kt",
 	"com/opentune/data/connect/SharedSettings.kt",
@@ -180,6 +187,8 @@ val nativeAudio = tasks.register("nativeAudio") {
     val out = layout.buildDirectory.dir("native-audio")
     inputs.files(audio, mediaWin, mediaMac, header)
     outputs.dir(out)
+    // A build without a compiler leaves nothing here: tried again next time, not taken as done.
+    outputs.upToDateWhen { out.get().asFile.walk().any { it.isFile } }
     doLast {
         val os = System.getProperty("os.name").lowercase()
         val arm = System.getProperty("os.arch").let { it == "aarch64" || it == "arm64" }
@@ -301,7 +310,6 @@ dependencies {
     implementation(project(":shared"))
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
-    implementation(compose.materialIconsExtended)
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.11.0")
 
     implementation("io.ktor:ktor-client-core:3.5.2")
