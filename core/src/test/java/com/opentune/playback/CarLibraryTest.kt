@@ -54,9 +54,9 @@ class CarLibraryTest {
     }
 
     @Test
-    fun rootHasFourTabsWithIcons() = runBlocking {
+    fun rootHasThreeTabsWithIcons() = runBlocking {
         val tabs = car.children(CarLibrary.ROOT, null)
-        assertEquals(listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.PODCASTS, CarLibrary.DOWNLOADS), tabs.map { it.mediaId })
+        assertEquals(listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.DOWNLOADS), tabs.map { it.mediaId })
         assertTrue(tabs.all { it.mediaMetadata.isBrowsable == true && it.mediaMetadata.isPlayable == false })
         // Android Auto draws a tab's icon from a resource URI.
         assertTrue(tabs.all { it.mediaMetadata.artworkUri?.scheme == "android.resource" })
@@ -75,25 +75,31 @@ class CarLibraryTest {
         assertTrue(tiles.none { it.mediaId == CarLibrary.DOWNLOADS })
         // A grid tile with no artwork shows Android Auto's broken-image triangle.
         assertTrue(tiles.all { it.mediaMetadata.artworkUri != null })
-        assertEquals("symbol_library_music_rounded", tiles.single { it.mediaMetadata.title == "Empty" }.mediaMetadata.artworkUri?.lastPathSegment)
+        assertTrue(tiles.any { it.mediaId == CarLibrary.PODCASTS })
+        assertTrue(tiles.any { it.mediaId == CarLibrary.BOOKS })
+        val playlists = car.children(tiles.single { it.mediaMetadata.title == "Playlists" }.mediaId, null)
+        assertTrue(playlists.any { it.mediaId == CarLibrary.LIKED })
+        assertTrue(playlists.single { it.mediaMetadata.title == "Empty" }.mediaMetadata.artworkUri != null)
     }
 
     @Test
-    fun downloadedShowsAllThenEachDownloadedList() = runBlocking {
+    fun downloadedPlaylistsShowMusicAndKeepLegacyIds() = runBlocking {
         val done = com.opentune.data.download.DownloadState.DONE
         // First and third on the phone; the second still to come.
         songs.forEachIndexed { i, s ->
             val ref = com.opentune.data.library.SongRef(s.videoId, s.title, s.artist, s.thumbnailUrl)
+            val file = java.io.File(context.cacheDir, s.videoId).apply { writeText("local audio") }
             com.opentune.data.download.Downloads.put(s.videoId) {
-                com.opentune.data.download.DownloadEntry(ref, if (i == 1) com.opentune.data.download.DownloadState.QUEUED else done, addedAt = i.toLong())
+                com.opentune.data.download.DownloadEntry(ref, if (i == 1) com.opentune.data.download.DownloadState.QUEUED else done,
+                    path = file.path, addedAt = i.toLong())
             }
         }
         com.opentune.data.download.DownloadedLists.save("PLmix", "Road trip", "", null, songs.map { it.videoId })
         // One picked on its own: too few to show as a list, as on the app's Downloads page.
         com.opentune.data.download.DownloadedLists.noteSongs("PLfew", "Few", "", null, songs.take(1).map { it.videoId })
         try {
-            val tiles = car.children(CarLibrary.DOWNLOADS, null)
-            assertEquals(listOf(CarLibrary.DOWNLOADS_ALL, "${CarLibrary.DOWNLOADED_LIST}PLmix"), tiles.map { it.mediaId })
+            val tiles = car.children(CarLibrary.DOWNLOAD_PLAYLISTS, null)
+            assertEquals(listOf(CarLibrary.DOWNLOAD_TRACKS, "${CarLibrary.DOWNLOADED_LIST}PLmix"), tiles.map { it.mediaId })
             assertTrue(tiles.all { it.mediaMetadata.isBrowsable == true && it.mediaMetadata.artworkUri != null })
             // A list opens to its downloaded songs, in its own order.
             val list = car.children("${CarLibrary.DOWNLOADED_LIST}PLmix", null)
@@ -102,7 +108,8 @@ class CarLibraryTest {
             val legacy = MediaItem.Builder().setMediaId("${CarLibrary.DOWNLOADS}|${songs[0].videoId}").build()
             val queue = CarLibrary(context).resolve(listOf(legacy), 0, 0L)
             // (Other tests may leave downloads of their own in the store, so the whole list is read from it.)
-            val all = com.opentune.data.download.Downloads.doneNow().sortedByDescending { it.addedAt }.map { it.song.videoId }
+            val all = com.opentune.data.download.Downloads.doneNow().sortedByDescending { it.addedAt }
+                .map { it.song.videoId }.filter { com.opentune.data.download.Downloads.fileFor(it) != null }
             assertEquals(all, queue.mediaItems.map { it.mediaId })
             assertTrue(all.indexOf(songs[2].videoId) < all.indexOf(songs[0].videoId))
             assertEquals(all.indexOf(songs[0].videoId), queue.startIndex)
@@ -215,23 +222,73 @@ class CarLibraryTest {
     @Test
     fun allDestinationsRemainReachableWhenTabsAreLimited() = runBlocking {
         val browser = MediaSession.ControllerInfo.createTestOnlyControllerInfo("car", 0, 0, 0, 0, true, Bundle.EMPTY, true)
-        val all = listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.PODCASTS, CarLibrary.DOWNLOADS)
+        val all = listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.DOWNLOADS)
         for (limit in listOf(1, 2, 3, 4, 2, 0)) {
             car.rootRequested(browser, Bundle().apply { putInt(MediaConstants.EXTRAS_KEY_ROOT_CHILDREN_LIMIT, limit) })
             val tabs = car.children(CarLibrary.ROOT, browser)
-            assertEquals(if (limit == 0) 4 else limit, tabs.size)
+            assertEquals(if (limit == 0) 3 else minOf(limit, 3), tabs.size)
             val folder = if (limit == 1) tabs.single().mediaId else CarLibrary.LIBRARY
             val visible = (tabs + car.children(folder, browser)).map { it.mediaId }.filter { it in all }
             assertEquals(all, visible)
             val downloads = car.children(visible.last(), browser)
-            assertEquals(CarLibrary.DOWNLOADS_ALL, downloads.first().mediaId)
+            assertEquals(listOf("Playlists", "Albums", "Artists", "Podcasts", "Books"), downloads.map { it.mediaMetadata.title.toString() })
         }
     }
 
     @Test
     fun theRootIsTrimmedToWhatABrowserCanShow() {
-        assertEquals(4, car.rootTabs(0).size)
-        assertEquals(listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.PODCASTS), car.rootTabs(3).map { it.mediaId })
+        assertEquals(3, car.rootTabs(0).size)
+        assertEquals(listOf(CarLibrary.HOME, CarLibrary.LIBRARY, CarLibrary.DOWNLOADS), car.rootTabs(3).map { it.mediaId })
+    }
+
+    @Test
+    fun resumeTileRestoresQueuePositionAndTiersAfterRestart() = runBlocking {
+        val saved = QueueStore.Saved(
+            songs.map(com.opentune.data.library.SongRef::of), index = 1, positionMs = 54_321L, source = "Road trip",
+            tiers = listOf(com.opentune.data.model.QueueTier.CONTEXT, com.opentune.data.model.QueueTier.USER, com.opentune.data.model.QueueTier.AUTOPLAY),
+        )
+        val browser = CarLibrary(context) { saved }
+        val tile = browser.homeResumeItems().first()
+        assertEquals(CarLibrary.RESUME_QUEUE, tile.mediaId)
+        val resolved = CarLibrary(context) { saved }.resolve(listOf(tile), 0, 0)
+        assertEquals(songs.map { it.videoId }, resolved.mediaItems.map { it.mediaId })
+        assertEquals(1, resolved.startIndex)
+        assertEquals(54_321L, resolved.startPositionMs)
+        assertEquals(saved.tiers, resolved.mediaItems.map { it.queueTier })
+        assertEquals("Road trip", resolved.mediaItems[1].queueSource)
+    }
+
+    @Test
+    fun downloadedEpisodesAndBooksPlayRealFilesAfterRestart() = runBlocking {
+        val downloads = com.opentune.data.download.Downloads
+        val episode = PodcastEpisode("carEpisode1", "An episode", "A show")
+        Podcasts.starting(episode)
+        val book = Song("book:carTest/01|extra.mp3", "Chapter one", "Reader", null, albumName = "A book")
+        val missing = Song("book:carTest/02.mp3", "Chapter two", "Reader", null, albumName = "A book")
+        val audio = listOf(episode.toSong(), book, missing)
+        val file = java.io.File(context.cacheDir, "spoken-car-test").apply { writeText("local audio") }
+        audio.forEach { song ->
+            downloads.put(song.videoId) {
+                com.opentune.data.download.DownloadEntry(
+                    com.opentune.data.library.SongRef.of(song), com.opentune.data.download.DownloadState.DONE,
+                    path = if (song == missing) null else file.path,
+                )
+            }
+        }
+        try {
+            val show = car.children(CarLibrary.DOWNLOAD_PODCASTS, null).single { it.mediaMetadata.title == "A show" }
+            val bookFolder = car.children(CarLibrary.DOWNLOAD_BOOKS, null).single { it.mediaMetadata.title == "A book" }
+            assertTrue(car.children(CarLibrary.DOWNLOAD_TRACKS, null).none { it.mediaId.endsWith(episode.videoId) || it.mediaId.endsWith(book.videoId) })
+            for ((parent, id) in listOf(show.mediaId to episode.videoId, bookFolder.mediaId to book.videoId)) {
+                val row = car.children(parent, null).single()
+                val cold = CarLibrary(context).resolve(listOf(row), 0, 0L)
+                assertEquals(id, cold.mediaItems.single().mediaId)
+                assertEquals(android.net.Uri.fromFile(file), cold.mediaItems.single().localConfiguration?.uri)
+            }
+        } finally {
+            file.delete()
+            audio.forEach { song -> downloads.put(song.videoId) { it!!.copy(state = com.opentune.data.download.DownloadState.FAILED) } }
+        }
     }
 
     @Test
