@@ -58,6 +58,7 @@ val sharedFromCore = listOf(
     "com/opentune/data/covers/ArtistSignatures.kt",
     // Lyrics from every source the phone asks, without the romanizer (Android's ICU).
     "com/opentune/data/lyrics/LyricsRepository.kt",
+    "com/opentune/data/lyrics/LyricsMemoryCache.kt",
     // Lyrics kept between launches, and the one-time tips (the dock's Search orb points one out).
     "com/opentune/data/lyrics/LyricsDisk.kt",
     "com/opentune/data/tips/Tips.kt",
@@ -186,6 +187,8 @@ val nativeAudio = tasks.register("nativeAudio") {
     val out = layout.buildDirectory.dir("native-audio")
     inputs.files(audio, mediaWin, mediaMac, header)
     outputs.dir(out)
+    // A build without a compiler leaves nothing here: tried again next time, not taken as done.
+    outputs.upToDateWhen { out.get().asFile.walk().any { it.isFile } }
     doLast {
         val os = System.getProperty("os.name").lowercase()
         val arm = System.getProperty("os.arch").let { it == "aarch64" || it == "arm64" }
