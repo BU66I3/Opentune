@@ -130,7 +130,7 @@ private fun BookList(
 ) {
     val songs = remember(page) { page?.let { p -> p.chapters.map { it.toSong(p.book) } }.orEmpty() }
     val saved = at?.takeUnless { it.finished }
-    val resumeIndex = if (saved == null) null else page?.chapters?.indexOfFirst { it.id == saved.chapterId }?.takeIf { it >= 0 }
+    val resumeIndex = page?.let { saved?.resumeIndex(it.chapters.map(Audiobooks.Chapter::id)) }
     val play: (Int) -> Unit = { i -> if (page != null && songs.isNotEmpty()) actions.playAll(songs, i, false, page.book.title) }
     ListPageList(
         state = listState,

@@ -40,7 +40,11 @@ import com.opentune.i18n.Tr
 import com.opentune.ui.theme.AppIcons
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
@@ -63,6 +67,7 @@ import kotlinx.coroutines.withContext
 @UnstableApi
 class CarLibrary(
     private val context: Context,
+    private val background: CoroutineScope? = null,
     private val loadSavedQueue: suspend () -> QueueStore.Saved? = { withContext(Dispatchers.IO) { QueueStore.load() } },
 ) {
     /** The songs last listed under each node, for queueing a tapped song's list. */
@@ -73,6 +78,32 @@ class CarLibrary(
 
     /** Episodes handed out, so a tapped one is remembered as started and resumes where it was left. */
     private val episodes = ConcurrentHashMap<String, com.opentune.data.podcasts.PodcastEpisode>()
+
+    internal var online: () -> Boolean = AppSettings::isOnline
+    internal var loadBook: suspend (String) -> Audiobooks.BookPage = { Audiobooks.book(it, BOOK_TIMEOUT_MS) }
+    internal var loadPopular: suspend () -> List<Audiobooks.Book> = { Audiobooks.popular(timeoutMs = BOOK_TIMEOUT_MS) }
+    private val popular = BrowseCache { loadPopular() }
+
+    /** Refresh recommendations without delaying a page that already has local rows. */
+    private inner class BrowseCache<T>(private val load: suspend () -> List<T>) {
+        private val mutex = Mutex()
+        @Volatile private var saved: Pair<Long, List<T>>? = null
+
+        private fun fresh() = saved?.takeIf { System.currentTimeMillis() - it.first < HOME_FRESH_MS }?.second
+
+        private suspend fun refresh() = mutex.withLock {
+            fresh() ?: load().also { saved = System.currentTimeMillis() to it }
+        }
+
+        suspend fun rows(hasLocal: Boolean): List<T> {
+            val cached = saved?.second.orEmpty()
+            if (!online()) return cached
+            fresh()?.let { return it }
+            if (!hasLocal && cached.isEmpty()) return refresh()
+            if (!mutex.isLocked) background?.launch(Dispatchers.IO) { loadOr(emptyList()) { refresh() } }
+            return cached
+        }
+    }
 
     private var homeCache: Pair<Long, List<HomeShelf>>? = null
     private val bookPages = ConcurrentHashMap<String, Audiobooks.BookPage>()
@@ -215,7 +246,9 @@ class CarLibrary(
             // Rebuild downloaded rows from storage even if the car opened this page earlier.
             // A finished download can have been removed since the row was displayed.
             val songs = parent?.let {
-                if (download || listed[it] == null) loadOr(emptyList()) { children(it, null) }
+                if (download || listed[it]?.none { song -> song.videoId == videoId } != false) {
+                    loadOr(emptyList()) { children(it, null) }
+                }
                 listed[it]
             }
             episodes[videoId]?.let(Podcasts::starting)
@@ -269,7 +302,7 @@ class CarLibrary(
         explicit: Boolean = false,
         download: Boolean = false,
     ): MediaSession.MediaItemsWithStartPosition {
-        val useLocal = download || !AppSettings.isOnline()
+        val useLocal = download || !online()
         val items = songs.mapIndexedNotNull { index, song ->
             val file = if (useLocal) Downloads.fileFor(song.videoId) else null
             if (download && file == null) return@mapIndexedNotNull null
@@ -288,14 +321,27 @@ class CarLibrary(
         if (requested > 0) requested else Podcasts.resumeAt(id) ?: requested
 
     private suspend fun continueBook(bookId: String): MediaSession.MediaItemsWithStartPosition? {
+        val local = downloadedChapters(bookId)
+        val initial = Audiobooks.progress.value[bookId] ?: return null
+        val localIds = local.map(Song::videoId)
+        val localIndex = if (initial.chapterEnded) {
+            val next = Audiobooks.nextChapter(initial)
+            if (next != null) localIds.indexOf(next).takeIf { it >= 0 } else initial.resumeIndex(localIds)
+        } else initial.resumeIndex(localIds)
+        if (localIndex != null) {
+            return queue(local, localIndex, initial.positionFor(local[localIndex].videoId) ?: 0L,
+                explicit = true, download = true)
+        }
         val chapters = bookChapters(bookId)
-        // The row may have been listed before the listener moved to another chapter.
+        // Re-read after the network request. The listener may have moved to a new chapter.
         val saved = Audiobooks.progress.value[bookId] ?: return null
         if (saved.finished && chapters.isNotEmpty()) return queue(chapters, 0, 0L, explicit = true)
-        val index = chapters.indexOfFirst { it.videoId == saved.chapterId }
-        val position = saved.positionFor(saved.chapterId) ?: 0L
-        return if (index >= 0) queue(chapters, index, position, explicit = true)
-        else queue(listOf(bookSong(saved)), 0, position, explicit = true)
+        val expected = Audiobooks.nextChapter(saved)
+        val index = if (expected != null) chapters.indexOfFirst { it.videoId == expected }.takeIf { it >= 0 }
+            else saved.resumeIndex(chapters.map(Song::videoId))
+        if (index != null) return queue(chapters, index, saved.positionFor(chapters[index].videoId) ?: 0L, explicit = true)
+        if (saved.chapterEnded) throw java.io.IOException("Next chapter unavailable")
+        return queue(listOf(bookSong(saved)), 0, saved.positionFor(saved.chapterId) ?: 0L, explicit = true)
     }
 
     private fun bookPosition(id: String, requested: Long): Long =
@@ -305,7 +351,7 @@ class CarLibrary(
     fun toQueueItem(item: MediaItem): MediaItem {
         val (parent, videoId) = split(item.mediaId) ?: (null to item.mediaId)
         val downloaded = parent != null && (parent == DOWNLOADS || isDownloadNode(parent))
-        val local = if (downloaded || !AppSettings.isOnline()) Downloads.fileFor(videoId) else null
+        val local = if (downloaded || !online()) Downloads.fileFor(videoId) else null
         if (downloaded && local == null) throw UnsupportedOperationException("This download is no longer on the phone")
         if (parent == null) return item.buildUpon().setUri(local?.let(Uri::fromFile) ?: trackUri(videoId)).build()
         val known = listed[parent]?.firstOrNull { it.videoId == videoId } ?: Downloads.entries.value[videoId]?.song?.toSong()
@@ -335,7 +381,7 @@ class CarLibrary(
     private suspend fun homeItems(): List<MediaItem> {
         val now = System.currentTimeMillis()
         val shelves = homeCache?.takeIf { now - it.first < HOME_FRESH_MS }?.second
-            ?: if (AppSettings.isOnline()) loadOr(emptyList()) {
+            ?: if (online()) loadOr(emptyList()) {
                 com.opentune.data.ContentFilter.shelves(MusicRepository.home() + MusicRepository.homeMore.value)
                     .also { homeCache = now to it }
             } else emptyList()
@@ -400,7 +446,7 @@ class CarLibrary(
         }
         if (AccountStore.signedIn.value) {
             val cached = LibraryCache.playlists.value
-            val account = accountPlaylists(cached, AppSettings.isOnline()) { MusicRepository.libraryPlaylists() }
+            val account = accountPlaylists(cached, online()) { MusicRepository.libraryPlaylists() }
             com.opentune.data.library.PlaylistLinks.unlinked(account, local).forEach { list ->
                 list.browseId?.let { add(browseFolder(it, list.title, list.subtitle, list.thumbnailUrl, null, fallbackIcon = icon)) }
             }
@@ -427,8 +473,9 @@ class CarLibrary(
     private suspend fun collectionItems(parent: String): List<MediaItem> {
         val id = parent.removePrefix(COLLECTION)
         val local = withContext(Dispatchers.IO) { LibraryCache.collection(id)?.songs }.orEmpty()
-        val songs = if (AppSettings.isOnline()) loadOr(local) { MusicRepository.collection(id).songs } else local
-        return songs(parent, songs.ifEmpty { downloadedSongs(DownloadedLists.get(id)) })
+            .ifEmpty { downloadedSongs(DownloadedLists.get(id)) }
+        val tracks = loadPage(local) { MusicRepository.collection(id).songs }
+        return songs(parent, tracks)
     }
 
     internal fun downloadedItems(): List<MediaItem> = listOf(
@@ -457,7 +504,7 @@ class CarLibrary(
             val tracks = downloadedSongs(list)
             if (!DownloadedLists.shows(list, tracks.size)) return@forEach
             add(folder("$DOWNLOADED_LIST${list.id}", list.title,
-                artwork = if (AppSettings.isOnline()) list.thumbnailUrl else null,
+                artwork = if (online()) list.thumbnailUrl else null,
                 artworkId = downloadCover(tracks),
                 type = if (album) MediaMetadata.MEDIA_TYPE_ALBUM else MediaMetadata.MEDIA_TYPE_PLAYLIST,
                 fallbackIcon = if (album) AppIcons.Album else AppIcons.QueueMusic))
@@ -512,7 +559,7 @@ class CarLibrary(
             parent == DOWNLOADS_ALL -> downloadedFiles()
             parent == DOWNLOAD_TRACKS -> downloadedFiles().filter(::isMusic)
             parent.startsWith(DOWNLOADED_LIST) -> downloadedSongs(DownloadedLists.get(parent.removePrefix(DOWNLOADED_LIST)))
-            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles().filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }
+            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles().filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }.asReversed()
             parent.startsWith(DOWNLOAD_ARTIST) -> downloadedFiles().filter { isMusic(it) && it.artist == key(DOWNLOAD_ARTIST) }
             parent.startsWith(DOWNLOAD_SHOW) -> downloadedFiles().filter { isPodcast(it) && showKey(it) == key(DOWNLOAD_SHOW) }
             parent.startsWith(DOWNLOAD_BOOK) -> downloadedChapters(key(DOWNLOAD_BOOK))
@@ -575,7 +622,7 @@ class CarLibrary(
             val chapter = chapters.first()
             Audiobooks.Book(id, chapter.albumName ?: id, chapter.artist)
         }
-        val discover = if (AppSettings.isOnline()) loadOr(emptyList()) { Audiobooks.popular() } else emptyList()
+        val discover = popular.rows(started.isNotEmpty() || kept.isNotEmpty())
         val yourBooks = (started + kept).mapTo(hashSetOf()) { it.id }
         return (started + kept + discover).distinctBy { it.id }.take(MAX_SONGS).map { book ->
             folder(BOOK_PAGE + Uri.encode(book.id), book.title, book.author, book.coverUrl,
@@ -597,18 +644,23 @@ class CarLibrary(
     }
 
     private suspend fun bookChapters(id: String): List<Song> {
-        val online = AppSettings.isOnline()
-        val page = bookPages[id] ?: if (online) loadOr(null) {
-            Audiobooks.book(id).also {
+        val local = downloadedChapters(id).ifEmpty {
+            listOfNotNull(Audiobooks.progress.value[id]?.let(::bookSong))
+        }
+        return loadPage(local) {
+            val page = bookPages[id] ?: loadBook(id).also {
                 if (bookPages.size >= MAX_SONGS) bookPages.clear()
                 bookPages[id] = it
             }
-        } else null
-        val songs = page?.let { b -> b.chapters.map { it.toSong(b.book) } }.orEmpty()
-        val available = if (online) songs else songs.filter { Downloads.fileFor(it.videoId) != null }
-        return available.ifEmpty {
-            downloadedChapters(id).ifEmpty { listOfNotNull(Audiobooks.progress.value[id]?.let(::bookSong)) }
+            page.chapters.map { it.toSong(page.book) }
         }
+    }
+
+    /** An unreachable page is an I/O error unless the phone can serve it locally. */
+    private suspend fun <T> loadPage(local: List<T>, load: suspend () -> List<T>): List<T> {
+        if (!online()) return local.ifEmpty { throw java.io.IOException("Page unavailable offline") }
+        val loaded = if (local.isEmpty()) load() else loadOr(local, load)
+        return loaded.ifEmpty { local }
     }
 
     private fun chapterRows(parent: String, rows: List<Song>): List<MediaItem> = rows.map {
@@ -659,7 +711,7 @@ class CarLibrary(
     internal suspend fun showItems(parentId: String): List<MediaItem> {
         val id = parentId.removePrefix(PODCAST_SHOW)
         val local = downloadedEpisodes(downloadedFiles().filter { isPodcast(it) && showKey(it) == id })
-        val rows = loadOr(local) { podcasts.episodesOf(id) }.ifEmpty { local }
+        val rows = loadPage(local) { podcasts.episodesOf(id) }
         return episodes(parentId, rows.take(MAX_SONGS), null)
     }
 
@@ -714,11 +766,15 @@ class CarLibrary(
 
     private suspend fun artistItems(parentId: String): List<MediaItem> {
         val id = parentId.removePrefix(ARTIST)
-        val page = if (AppSettings.isOnline()) loadOr(null) { MusicRepository.artist(id) } else null
-        if (page == null) {
-            val name = NewReleases.followed.value.firstOrNull { it.browseId == id }?.name
-            return songs(parentId, downloadedFiles().filter { isMusic(it) && it.artist == name })
+        val name = NewReleases.followed.value.firstOrNull { it.browseId == id }?.name
+        val local = downloadedFiles().filter { isMusic(it) && it.artist == name }
+        val page = when {
+            !online() && local.isEmpty() -> throw java.io.IOException("Artist unavailable offline")
+            !online() -> null
+            local.isEmpty() -> MusicRepository.artist(id)
+            else -> loadOr(null) { MusicRepository.artist(id) }
         }
+        if (page == null) return songs(parentId, local)
         val top = songs(parentId, page.songs.take(MAX_SONGS), group = "Top songs")
         val more = page.sections.flatMap { section ->
             section.items.take(PER_SHELF).mapNotNull { item ->
@@ -906,6 +962,7 @@ class CarLibrary(
         private const val MAX_SONGS = 100
         private const val MAX_SHELVES = 12
         private const val PER_SHELF = 8
+        private const val BOOK_TIMEOUT_MS = 3_000L
         private const val HOME_FRESH_MS = 10 * 60 * 1000L
         /** Android Auto shows its search box when the root says so. */
         private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"

@@ -145,7 +145,7 @@ class PlaybackService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
 
     /** What Android Auto and other media browsers can browse; see [CarLibrary]. */
-    private val car by lazy { CarLibrary(this) }
+    private val car by lazy { CarLibrary(this, background = scope) }
     private var carConnection: CarConnection? = null
     private var carConnectionType = CarConnection.CONNECTION_TYPE_NOT_CONNECTED
     private val carConnectionObserver = Observer<Int> { type ->
@@ -1010,7 +1010,12 @@ class PlaybackService : MediaLibraryService() {
             .build()
         carConnection = CarConnection(this).also { it.type.observeForever(carConnectionObserver) }
         // Another of the person's devices playing (Connect): the notification shows and controls that one.
-        scope.launch { com.opentune.data.connect.Connect.controlling.collect { showRemote(it, sessionActivity) } }
+        scope.launch {
+            com.opentune.data.connect.Connect.controlling.collect {
+                showRemote(it, sessionActivity)
+                refreshButtons()
+            }
+        }
         // On the watch, controlling another device keeps Connect going with the app closed, so its
         // media controls (tile, wrist raise, headphone buttons) still reach that device.
         if (PlaybackHooks.keepRemote) scope.launch {
@@ -1646,7 +1651,9 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
             val player = mediaSession.player
             val canKeepQueue = (player is FadingSessionPlayer || player is MusicAssistantPlayer) && player.mediaItemCount > 0
-            car.resolve(mediaItems, startIndex, startPositionMs, currentQueueAvailable = canKeepQueue)
+            withContext(Dispatchers.IO) {
+                car.resolve(mediaItems, startIndex, startPositionMs, currentQueueAvailable = canKeepQueue)
+            }
         }
 
         override fun onGetLibraryRoot(
@@ -1682,7 +1689,8 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
             try {
-                LibraryResult.ofItemList(car.children(parentId, browser).page(page, pageSize), params)
+                val rows = withContext(Dispatchers.IO) { car.children(parentId, browser) }
+                LibraryResult.ofItemList(rows.page(page, pageSize), params)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -2324,6 +2332,9 @@ class PlaybackService : MediaLibraryService() {
         com.opentune.data.audiobooks.Audiobooks.save(
             id, positionMs.coerceAtLeast(0), metadata.albumTitle?.toString().orEmpty(),
             metadata.artist?.toString().orEmpty(), reachedEnd, durationMs,
+            queueChapters = if (reachedEnd) mediaSession?.player?.let { player ->
+                (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
+            }.orEmpty() else emptyList(),
         )
         return true
     }

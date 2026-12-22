@@ -47,6 +47,14 @@ object Audiobooks {
         val chapterEnded: Boolean = false,
         val chapterDurationMs: Long = 0L,
     ) {
+        /** Resume after an end-of-track stop, even if playback never transitioned. */
+        fun resumeIndex(ids: List<String>): Int? {
+            if (finished) return null
+            val index = ids.indexOf(chapterId)
+            if (index < 0) return null
+            return (if (chapterEnded) index + 1 else index).takeIf { it in ids.indices }
+        }
+
         fun positionFor(chapterId: String, minMs: Long = 0): Long? = positionMs.takeIf {
             this.chapterId == chapterId && !finished && !chapterEnded &&
                 it > minMs && (chapterDurationMs <= 0 || it < chapterDurationMs)
@@ -64,6 +72,12 @@ object Audiobooks {
         for ((id, ids) in chapterOrder) order.put(JSONObject().put("book", id).put("chapters", JSONArray(ids)))
         prefs?.edit()?.putString("chapter-order", order.toString())?.apply()
         Unit
+    }
+
+    internal fun nextChapter(progress: Progress): String? {
+        if (!progress.chapterEnded || progress.finished) return null
+        val ids = synchronized(chapterOrder) { chapterOrder[progress.bookId] } ?: return null
+        return progress.resumeIndex(ids)?.let(ids::get)
     }
 
     internal fun orderChapters(bookId: String, ids: List<String>): List<String> {
@@ -136,11 +150,13 @@ object Audiobooks {
         author: String,
         reachedEnd: Boolean = false,
         durationMs: Long = 0L,
+        queueChapters: List<String> = emptyList(),
     ) {
         val book = bookOf(chapterId)
         val known = _progress.value[book]
         val previous = known?.takeIf { it.chapterId == chapterId }
         val last = synchronized(chapterOrder) { chapterOrder[book]?.lastOrNull() } ?: known?.lastChapterId
+            ?: if (reachedEnd) inferredLastChapter(book, chapterId, queueChapters) else null
         val duration = durationMs.takeIf { it > 0 } ?: previous?.chapterDurationMs ?: 0L
         val ended = reachedEnd || (duration > 0 && positionMs >= duration) ||
             (previous?.chapterEnded == true && positionMs >= previous.positionMs)
@@ -157,6 +173,17 @@ object Audiobooks {
                 .put("chapterEnded", p.chapterEnded).put("chapterDuration", p.chapterDurationMs))
         }
         prefs?.edit()?.putString("progress", arr.toString())?.apply()
+    }
+
+    private fun inferredLastChapter(book: String, current: String, queue: List<String>): String? {
+        val chapters = queue.filter { isChapter(it) && bookOf(it) == book }
+        val downloaded = com.opentune.data.download.Downloads.entries.value.values.filter {
+            it.state == com.opentune.data.download.DownloadState.DONE && isChapter(it.song.videoId) &&
+                bookOf(it.song.videoId) == book
+        }.map { it.song.videoId }
+        // A single queued chapter can be a standalone selection from a longer book.
+        if (chapters.size > 1 && current in chapters) return chapters.last()
+        return orderChapters(book, downloaded).lastOrNull()?.takeIf { current in downloaded }
     }
 
     /** Where to pick [chapterId] up, when it's the chapter its book was left in. */
@@ -181,10 +208,10 @@ object Audiobooks {
     }
 
     /** The most listened-to books, a page at a time. */
-    suspend fun popular(page: Int = 1): List<Book> = search(null, page)
+    suspend fun popular(page: Int = 1, timeoutMs: Long = 0): List<Book> = search(null, page, timeoutMs)
 
     /** Books whose title or author matches [query]; with no query, the most popular. */
-    suspend fun search(query: String?, page: Int = 1): List<Book> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String?, page: Int = 1, timeoutMs: Long = 0): List<Book> = withContext(Dispatchers.IO) {
         val q = buildString {
             append("collection:$COLLECTION AND mediatype:audio")
             query?.trim()?.takeIf { it.isNotEmpty() }?.let { text ->
@@ -200,13 +227,13 @@ object Audiobooks {
             .addQueryParameter("rows", "$PAGE_SIZE").addQueryParameter("page", "$page")
             .addQueryParameter("output", "json")
             .build()
-        val docs = JSONObject(get(url.toString())).getJSONObject("response").getJSONArray("docs")
+        val docs = JSONObject(get(url.toString(), timeoutMs)).getJSONObject("response").getJSONArray("docs")
         (0 until docs.length()).mapNotNull { i -> parseBook(docs.getJSONObject(i)) }
     }
 
     /** A book's details and its chapters, in order. */
-    suspend fun book(id: String): BookPage = withContext(Dispatchers.IO) {
-        val root = JSONObject(get("$ARCHIVE/metadata/${Uri.encode(id)}"))
+    suspend fun book(id: String, timeoutMs: Long = 0): BookPage = withContext(Dispatchers.IO) {
+        val root = JSONObject(get("$ARCHIVE/metadata/${Uri.encode(id)}", timeoutMs))
         val meta = root.getJSONObject("metadata")
         val book = Book(id, clean(text(meta, "title")).ifEmpty { id }, cleanAuthor(text(meta, "creator")), text(meta, "runtime").ifEmpty { null })
         val chapters = chapters(id, root.getJSONArray("files"))
@@ -279,11 +306,14 @@ object Audiobooks {
     private fun stripHtml(html: String) = html.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
         .replace(Regex("<[^>]+>"), "").replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").trim()
 
-    private fun get(url: String): String =
-        Http.client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+    private fun get(url: String, timeoutMs: Long): String {
+        val call = Http.client.newCall(Request.Builder().url(url).build())
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        return call.execute().use { r ->
             check(r.isSuccessful) { com.opentune.i18n.Tr.f("The Internet Archive said {0}", r.code) }
             r.body?.string().orEmpty()
         }
+    }
 
     private const val PAGE_SIZE = 30
     /** The MP3 forms an Archive LibriVox item carries, best first. */

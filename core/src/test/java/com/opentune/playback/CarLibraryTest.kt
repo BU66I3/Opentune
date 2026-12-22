@@ -57,6 +57,8 @@ class CarLibraryTest {
 
     @Before
     fun likeSongs() {
+        car.online = { true }
+        car.loadBook = { throw IOException("No catalogue") }
         LibraryStore.init(context)
         // setLiked puts each newest first, so like in reverse to keep the order.
         songs.reversed().forEach { LibraryStore.setLiked(it, true) }
@@ -480,6 +482,72 @@ class CarLibraryTest {
         assertEquals(emptyList<ShelfItem>(), car.accountPlaylists(cached, online = true) { emptyList() })
         assertEquals(cached, car.accountPlaylists(cached, online = true) { throw IOException("Disconnected during refresh") })
         assertEquals(cached, car.accountPlaylists(cached, online = false) { error("An offline browse must not fetch playlists") })
+    }
+
+    @Test
+    fun continueAfterChapterEndUsesNextDownloadedFileWithoutNetwork() = runBlocking {
+        val ids = listOf("book:timer/1.mp3", "book:timer/2.mp3")
+        Audiobooks.init(context)
+        Audiobooks.save(ids.first(), 60_000L, "Timer", "Reader", reachedEnd = true, queueChapters = ids)
+        val saved = Audiobooks.progress.value.getValue("timer")
+        assertEquals(1, saved.resumeIndex(ids))
+        withDownloadedChapters(ids) {
+            car.loadBook = { throw AssertionError("Unexpected network request") }
+            car.loadPopular = { throw AssertionError("Recommendations blocked local books") }
+            assertTrue(car.children(CarLibrary.BOOKS, null).any { it.mediaId == CarLibrary.BOOK_PAGE + "timer" })
+            val tile = car.homeResumeItems().single { it.mediaId.endsWith(ids.first()) }
+            val queue = car.resolve(listOf(tile), 0, 0)
+            assertEquals(ids.last(), queue.mediaItems[queue.startIndex].mediaId)
+            assertEquals("file", queue.mediaItems[queue.startIndex].localConfiguration?.uri?.scheme)
+            assertEquals(0L, queue.startPositionMs)
+        }
+    }
+
+    @Test
+    fun lastChapterCanBeInferredWithoutCatalogue() = runBlocking {
+        Audiobooks.init(context)
+        val queue = listOf("book:fromQueue/one", "book:fromQueue/two")
+        Audiobooks.save(queue.last(), 40_000, "Book", "Author", reachedEnd = true, queueChapters = queue)
+        assertTrue(Audiobooks.progress.value.getValue("fromQueue").finished)
+        val files = listOf("book:fromFiles/10.mp3", "book:fromFiles/2.mp3")
+        withDownloadedChapters(files) {
+            Audiobooks.save(files.first(), 40_000, "Book", "Author", reachedEnd = true)
+            assertTrue(Audiobooks.progress.value.getValue("fromFiles").finished)
+        }
+    }
+
+    @Test
+    fun missingChapterInFallbackReloadsTheCatalogueWhenTapped() = runBlocking {
+        val id = "retried"
+        val parent = CarLibrary.BOOK_PAGE + id
+        val ids = listOf("book:retried/1.mp3", "book:retried/2.mp3")
+        withDownloadedChapters(ids.take(1)) {
+            assertEquals(1, car.children(parent, null).size)
+            car.loadBook = { Audiobooks.BookPage(Audiobooks.Book(id, "Title", "Author"), null, null,
+                ids.mapIndexed { index, chapter -> Audiobooks.Chapter(chapter, index + 1, chapter, 50_000L) }) }
+            val tapped = MediaItem.Builder().setMediaId("$parent|${ids.last()}").build()
+            val queue = car.resolve(listOf(tapped), 0, 0L)
+            assertEquals(ids, queue.mediaItems.map { it.mediaId })
+            assertEquals(1, queue.startIndex)
+        }
+    }
+
+    @Test
+    fun emptyFailedBookReturnsAnErrorAndRecommendationsAreCached() = runBlocking {
+        try {
+            car.children(CarLibrary.BOOK_PAGE + "absent", null)
+            throw AssertionError("Expected an I/O error")
+        } catch (_: IOException) {
+            // PlaybackService translates this into ERROR_IO.
+        }
+        Audiobooks.init(context)
+        var requests = 0
+        car.loadPopular = {
+            requests++
+            listOf(Audiobooks.Book("discover", "New title", "Author"))
+        }
+        repeat(2) { assertTrue(car.children(CarLibrary.BOOKS, null).any { it.mediaId.endsWith("discover") }) }
+        assertEquals(1, requests)
     }
 
     private suspend fun withDownloadedChapters(ids: List<String>, check: suspend () -> Unit) {
