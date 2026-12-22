@@ -58,7 +58,7 @@ class CarLibraryTest {
     @Before
     fun likeSongs() {
         car.online = { true }
-        car.loadBook = { throw IOException("No catalogue") }
+        car.loadBook = { _, _ -> throw IOException("No catalogue") }
         LibraryStore.init(context)
         // setLiked puts each newest first, so like in reverse to keep the order.
         songs.reversed().forEach { LibraryStore.setLiked(it, true) }
@@ -254,7 +254,7 @@ class CarLibraryTest {
             val library = car.children(CarLibrary.LIBRARY, browser).map { it.mediaId }
             val hidden = if (limit in 2..3) all - expected.toSet() else emptyList()
             assertEquals(hidden + CarLibrary.DOWNLOADS, library.take(hidden.size + 1))
-            assertEquals(listOf("Playlists", "Albums", "Artists", "Podcasts", "Books"),
+            assertEquals(listOf("Playlists", "Albums", "Artists", "Podcasts"),
                 car.children(CarLibrary.DOWNLOADS, browser).map { it.mediaMetadata.title.toString() })
         }
     }
@@ -277,6 +277,85 @@ class CarLibraryTest {
             assertTrue(car.children(CarLibrary.BROWSE, null).any { it.mediaId == CarLibrary.PODCAST_NEW })
             assertEquals("Part two", car.children(CarLibrary.PODCAST_NEW, null).first().mediaMetadata.title)
             assertEquals("New", car.children(CarLibrary.RELEASES, null).single().mediaMetadata.title)
+        }
+    }
+
+    @Test
+    fun carRadioClearsShuffleForThePhoneAndTheSharedQueue() {
+        val phone = PlayerConnection(context)
+        SingleSongPlayback.attach(phone)
+        try {
+            SmartShuffle.startList(songs)
+            SmartShuffle.setOn(true)
+            assertTrue(SmartShuffle.on.value)
+            SingleSongPlayback.reset("Test radio", null)
+            assertEquals("Test radio", phone.source.value)
+            assertEquals(ShuffleMode.OFF, phone.shuffleMode.value)
+            assertTrue(!SmartShuffle.on.value)
+            assertNull(SmartShuffle.origin.value)
+        } finally {
+            phone.disconnect()
+        }
+    }
+
+    @Test
+    fun independentlyDownloadedAlbumKeepsTiesInInsertionOrder() = runBlocking {
+        val ids = listOf("albumLater1", "albumFirst2", "albumFirst3")
+        withDownloadedFiles(ids) {
+            ids.forEachIndexed { index, id ->
+                Downloads.put(id) { entry ->
+                    val track = requireNotNull(entry)
+                    track.copy(song = track.song.copy(albumName = "Same time"), addedAt = if (index == 0) 2L else 1L)
+                }
+            }
+            val album = car.children(CarLibrary.DOWNLOAD_ALBUMS, null).single { it.mediaMetadata.title == "Same time" }
+            val rows = car.children(album.mediaId, null)
+            assertEquals(listOf(ids[1], ids[2], ids[0]), rows.map { it.mediaId.substringAfter('|') })
+        }
+    }
+
+    @Test
+    fun unvalidatedNetworkStillTriesFollowedShowsAndEmptyBooksReportsOffline() = runBlocking {
+        car.online = { false }
+        car.podcasts = FakePodcasts()
+        assertEquals(2, car.showItems(CarLibrary.PODCAST_SHOW + "MPSPshow").size)
+        assertTrue(runCatching { car.children(CarLibrary.BOOKS, null) }.exceptionOrNull() is IOException)
+    }
+
+    @Test
+    fun onlyBooksWithAFallbackUseTheShortDeadline() = runBlocking {
+        Audiobooks.init(context)
+        val calls = mutableListOf<Long>()
+        car.loadBook = { _, timeout ->
+            calls.add(timeout)
+            throw IOException("Offline")
+        }
+        runCatching { car.children(CarLibrary.BOOK_PAGE + "unopened", null) }
+        Audiobooks.save("book:cached/1", 40_000, "Book", "Author")
+        val fallback = car.children(CarLibrary.BOOK_PAGE + "cached", null).single()
+        car.resolve(listOf(fallback), 0, 0L)
+        assertEquals(listOf(0L, 3000L), calls)
+    }
+
+    @Test
+    fun releaseAndMoodShelvesKeepItemsBeyondEightAndPageBeyondOneHundred() = runBlocking {
+        val rows = (1..101).map { ShelfItem("Track $it", "Artist", null, "track$it", null) }
+        val shelf = com.opentune.data.model.HomeShelf("New", rows)
+        car.loadReleases = { listOf(shelf) }
+        car.loadMood = { _, _ -> listOf(shelf) }
+        for (parent in listOf(CarLibrary.RELEASES, "mood:calm:quiet")) {
+            val pages = car.children(parent, null)
+            assertEquals(2, pages.size)
+            assertEquals(100, car.children(pages.first().mediaId, null).size)
+            val last = car.children(pages.last().mediaId, null).single()
+            assertEquals("Track 101", last.mediaMetadata.title)
+            val cold = CarLibrary(context).apply {
+                online = { true }
+                loadReleases = car.loadReleases
+                loadMood = car.loadMood
+            }
+            val old = MediaItem.Builder().setMediaId(last.mediaId).build()
+            assertEquals("Track 101", cold.resolve(listOf(old), 0, 0L).mediaItems.single().mediaMetadata.title)
         }
     }
 
@@ -320,7 +399,7 @@ class CarLibraryTest {
         val started = kotlinx.coroutines.CompletableDeferred<Unit>()
         val library = CarLibrary(context, background = scope)
         library.online = { true }
-        library.loadBook = {
+        library.loadBook = { _, _ ->
             started.complete(Unit)
             kotlinx.coroutines.awaitCancellation()
         }
@@ -627,7 +706,7 @@ class CarLibraryTest {
         val saved = Audiobooks.progress.value.getValue("timer")
         assertEquals(1, saved.resumeIndex(ids))
         withDownloadedFiles(ids) {
-            car.loadBook = { throw AssertionError("Unexpected network request") }
+            car.loadBook = { _, _ -> throw AssertionError("Unexpected network request") }
             car.loadPopular = { throw AssertionError("Recommendations blocked local books") }
             assertTrue(car.children(CarLibrary.BOOKS, null).any { it.mediaId == CarLibrary.BOOK_PAGE + "timer" })
             val tile = car.homeResumeItems().single { it.mediaId.endsWith(ids.first()) }
@@ -652,7 +731,7 @@ class CarLibraryTest {
         val ids = (1..3).map { "book:end/$it.mp3" }
         val chapters = ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, id, 30_000L) }
         Audiobooks.save(ids.last(), 30_000, "Book", "Author", reachedEnd = true)
-        car.loadBook = { Audiobooks.BookPage(Audiobooks.Book("end", "Book", "Author"), null, null, chapters) }
+        car.loadBook = { _, _ -> Audiobooks.BookPage(Audiobooks.Book("end", "Book", "Author"), null, null, chapters) }
         fun tile(id: String) = MediaItem.Builder().setMediaId("book-continue|$id").build()
         val restart = car.resolve(listOf(tile(ids.last())), 0, 0L)
         assertTrue(Audiobooks.progress.value.getValue("end").finished)
@@ -660,7 +739,7 @@ class CarLibraryTest {
         Audiobooks.save(ids.first(), 30_000, "Book", "Author", reachedEnd = true)
         val cold = CarLibrary(context).apply {
             online = { true }
-            loadBook = { throw IOException("Timeout") }
+            loadBook = { _, _ -> throw IOException("Timeout") }
         }
         val next = cold.resolve(listOf(tile(ids.first())), 0, 0L)
         assertEquals(ids, next.mediaItems.map { it.mediaId })
@@ -673,7 +752,7 @@ class CarLibraryTest {
         val ids = listOf("book:retry/1", "book:retry/2")
         Audiobooks.save(ids.first(), 25_000, "Retry", "Reader")
         val row = car.children(CarLibrary.BOOK_PAGE + "retry", null).single()
-        car.loadBook = { Audiobooks.BookPage(Audiobooks.Book("retry", "Retry", "Reader"), null, null,
+        car.loadBook = { _, _ -> Audiobooks.BookPage(Audiobooks.Book("retry", "Retry", "Reader"), null, null,
             ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, id, 50_000L) }) }
         assertEquals(ids, car.resolve(listOf(row), 0, 0L).mediaItems.map { it.mediaId })
     }
@@ -752,7 +831,7 @@ class CarLibraryTest {
         val ids = listOf("book:retried/1.mp3", "book:retried/2.mp3")
         withDownloadedFiles(ids.take(1)) {
             assertEquals(1, car.children(parent, null).size)
-            car.loadBook = { Audiobooks.BookPage(Audiobooks.Book(id, "Title", "Author"), null, null,
+            car.loadBook = { _, _ -> Audiobooks.BookPage(Audiobooks.Book(id, "Title", "Author"), null, null,
                 ids.mapIndexed { index, chapter -> Audiobooks.Chapter(chapter, index + 1, chapter, 50_000L) }) }
             val tapped = MediaItem.Builder().setMediaId("$parent|${ids.last()}").build()
             val queue = car.resolve(listOf(tapped), 0, 0L)

@@ -91,14 +91,14 @@ class CarLibrary(
     private val fallbackPages = ConcurrentHashMap.newKeySet<String>()
 
     internal var online: () -> Boolean = AppSettings::isOnline
-    internal var loadBook: suspend (String) -> Audiobooks.BookPage = { Audiobooks.book(it, BOOK_TIMEOUT_MS) }
-    internal var loadPopular: suspend () -> List<Audiobooks.Book> = { Audiobooks.popular(timeoutMs = BOOK_TIMEOUT_MS) }
-    private val popular = BrowseCache(BOOKS) { loadPopular() }
+    internal var loadBook: suspend (String, Long) -> Audiobooks.BookPage = { id, timeout -> Audiobooks.book(id, timeout) }
+    internal var loadPopular: suspend (Long) -> List<Audiobooks.Book> = { Audiobooks.popular(timeoutMs = it) }
+    private val popular = BrowseCache(BOOKS) { loadPopular(if (it) BOOK_TIMEOUT_MS else 0L) }
 
     private data class CachedRows<T>(val owner: String, val time: Long, val rows: List<T>)
 
     /** Serve local rows immediately and notify subscribed browsers after a refresh. */
-    private inner class BrowseCache<T>(private val parent: String, private val load: suspend () -> List<T>) {
+    private inner class BrowseCache<T>(private val parent: String, private val load: suspend (Boolean) -> List<T>) {
         private val mutex = Mutex()
         @Volatile private var saved: CachedRows<T>? = null
 
@@ -108,21 +108,21 @@ class CarLibrary(
 
         private fun fresh() = cached()?.takeIf { System.currentTimeMillis() - it.time < BROWSE_FRESH_MS }?.rows
 
-        private suspend fun refresh() = mutex.withLock {
+        private suspend fun refresh(hasFallback: Boolean) = mutex.withLock {
             val owner = LibraryCache.owner()
-            fresh() ?: load().also {
+            fresh() ?: load(hasFallback).also {
                 if (owner != LibraryCache.owner()) throw java.io.IOException("Account changed while loading")
                 saved = CachedRows(owner, System.currentTimeMillis(), it)
             }
         }
 
-        suspend fun rows(hasLocal: Boolean): List<T> {
+        suspend fun rows(hasLocal: Boolean, tryUnvalidated: Boolean = false): List<T> {
             val cached = cached()?.rows.orEmpty()
-            if (!online()) return cached
+            if (!online() && !tryUnvalidated) return cached
             fresh()?.let { return it }
-            if (!hasLocal && cached.isEmpty()) return refresh()
+            if (!hasLocal && cached.isEmpty()) return refresh(false)
             if (!mutex.isLocked) background?.launch(Dispatchers.IO) {
-                val refreshed = loadOr(cached) { refresh() }
+                val refreshed = loadOr(cached) { refresh(true) }
                 if (refreshed != cached) withContext(Dispatchers.Main) {
                     onRowsChanged(parent, refreshed.size)
                     if (parent == PODCAST_NEW) onRowsChanged(PODCASTS, refreshed.size)
@@ -138,7 +138,8 @@ class CarLibrary(
     private val home = BrowseCache(HOME) { loadHome() }
     private val releases = BrowseCache(RELEASES) { loadReleases() }
     private val moods = BrowseCache(MOODS) { loadMoods() }
-    private val moodPages = ConcurrentHashMap<String, List<HomeShelf>>()
+    internal var loadMood: suspend (String, String?) -> List<HomeShelf> = { id, params -> MusicRepository.shelves(id, params) }
+    private val moodPages = ConcurrentHashMap<String, BrowseCache<HomeShelf>>()
     private val stations = BrowseCache(RADIO) { Radio.popular() }
     private val latestEpisodes: BrowseCache<PodcastEpisode> = BrowseCache(PODCAST_NEW) { loadEpisodes() }
     private suspend fun loadEpisodes() = podcasts.latest(latestEpisodes.previous())
@@ -158,9 +159,10 @@ class CarLibrary(
         parent: String,
         cache: ConcurrentHashMap<String, BrowseCache<T>>,
         hasLocal: Boolean,
-        load: suspend () -> List<T>,
+        tryUnvalidated: Boolean = false,
+        load: suspend (Boolean) -> List<T>,
     ): List<T> {
-        if (!online()) {
+        if (!online() && !tryUnvalidated) {
             if (hasLocal) {
                 fallbackPages.add(parent)
                 return emptyList()
@@ -169,7 +171,7 @@ class CarLibrary(
         }
         if (cache.size >= MAX_SONGS && !cache.containsKey(parent)) cache.clear()
         val page = cache.getOrPut(parent) { BrowseCache(parent, load) }
-        val rows = page.rows(hasLocal)
+        val rows = page.rows(hasLocal, tryUnvalidated)
         if (rows.isEmpty() && hasLocal) fallbackPages.add(parent) else fallbackPages.remove(parent)
         return rows
     }
@@ -218,11 +220,24 @@ class CarLibrary(
         requestedId: String? = null,
     ): List<MediaItem> {
         val limit = browser?.let { rootLimits[it.packageName] } ?: 0
+        val page = if (parentId.startsWith(BROWSE_PAGE)) pageId(parentId, BROWSE_PAGE) else null
         val items = when {
+            page != null -> {
+                val (parent, index) = page
+                if ((parent != RELEASES && !parent.startsWith(MOOD)) || index > Int.MAX_VALUE / MAX_SONGS) return emptyList()
+                browseRows(parent).drop(index * MAX_SONGS).take(MAX_SONGS)
+            }
             parentId == ROOT -> rootTabs(limit)
             parentId == DIRECTORY -> destinations()
             parentId == BROWSE -> browseItems()
-            parentId == RELEASES -> shelfRows(RELEASES, releases.rows(false))
+            parentId == RELEASES || parentId.startsWith(MOOD) -> {
+                val rows = browseRows(parentId)
+                if (rows.size <= MAX_SONGS) rows else rows.chunked(MAX_SONGS).mapIndexed { index, chunk ->
+                    val first = index * MAX_SONGS + 1
+                    folder(BROWSE_PAGE + Uri.encode(parentId) + ":" + index,
+                        Tr.f("Items {0}–{1}", first, first + chunk.lastIndex), fallbackIcon = AppIcons.Explore)
+                }
+            }
             parentId == MOODS -> moods.rows(false).flatMap { section ->
                 section.items.mapNotNull { mood ->
                     val key = MOOD + Uri.encode(mood.browseId) + ":" + Uri.encode(mood.params.orEmpty())
@@ -230,19 +245,6 @@ class CarLibrary(
                     folder(key,
                         mood.title, artwork = mood.thumbnailUrl, group = section.title, fallbackIcon = AppIcons.Explore)
                 }
-            }
-            parentId.startsWith(MOOD) -> {
-                val key = parentId.removePrefix(MOOD)
-                val id = Uri.decode(key.substringBefore(':'))
-                val params = Uri.decode(key.substringAfter(':', "")).ifEmpty { null }
-                val cached = moodPages[parentId]
-                val shelves = cached ?: if (online()) {
-                    MusicRepository.shelves(id, params).also {
-                        if (moodPages.size >= MAX_SHELVES) moodPages.clear()
-                        moodPages[parentId] = it
-                    }
-                } else throw java.io.IOException("Mood unavailable offline")
-                shelfRows(parentId, shelves)
             }
             parentId.startsWith(MIX) -> {
                 val mix = mixes().firstOrNull { MIX + Uri.encode(it.id) == parentId }
@@ -522,9 +524,23 @@ class CarLibrary(
 
     private fun available(songs: List<Song>): List<Song> = filtered(songs).filter { playable(it.videoId) }
 
-    private fun availableCollection(id: String): Boolean =
-        online() || DownloadedLists.get(id)?.songIds?.any(::playable) == true ||
-            LibraryCache.peek(id)?.collection?.songs?.any { playable(it.videoId) } == true
+    // Scanning every saved album on each tab switch is costly. Cache track IDs briefly,
+    // scoped to the library owner, and check file availability against current downloads.
+    private val offlineAlbums = ConcurrentHashMap<Pair<String, String>, Pair<Long, List<String>>>()
+
+    private fun availableCollection(id: String): Boolean {
+        if (online() || DownloadedLists.get(id)?.songIds?.any(::playable) == true) return true
+        val owner = LibraryCache.owner()
+        val key = owner to id
+        val now = android.os.SystemClock.elapsedRealtime()
+        val tracks = LibraryCache.peek(id, owner)?.collection?.songs?.map { it.videoId }
+            ?: offlineAlbums[key]?.takeIf { now - it.first < 30_000L }?.second
+            ?: LibraryCache.collection(id, owner)?.songs.orEmpty().map { it.videoId }.also {
+                if (offlineAlbums.size >= 4 * MAX_SONGS) offlineAlbums.clear()
+                offlineAlbums[key] = now to it
+            }
+        return tracks.any(::playable)
+    }
 
     private fun availableItem(item: ShelfItem): Boolean =
         !(hideExplicit() && item.explicit) && (item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true))
@@ -571,10 +587,24 @@ class CarLibrary(
         }
     }
 
+    private suspend fun browseRows(parent: String): List<MediaItem> {
+        if (parent == RELEASES) return shelfRows(RELEASES, releases.rows(false))
+        val key = parent.removePrefix(MOOD)
+        val id = Uri.decode(key.substringBefore(':'))
+        val params = Uri.decode(key.substringAfter(':', "")).ifEmpty { null }
+        if (moodPages.size >= MAX_SHELVES && !moodPages.containsKey(parent)) moodPages.clear()
+        val page = moodPages.getOrPut(parent) { BrowseCache(parent) { loadMood(id, params) } }
+        val shelves = page.rows(false)
+        if (!online() && shelves.isEmpty()) throw java.io.IOException("Mood unavailable offline")
+        return shelfRows(parent, shelves)
+    }
+
     private fun shelfRows(prefix: String, shelves: List<HomeShelf>): List<MediaItem> =
-        shelves.take(MAX_SHELVES).flatMapIndexed { index, shelf ->
+        (if (prefix == RELEASES || prefix.startsWith(MOOD)) shelves else shelves.take(MAX_SHELVES))
+            .flatMapIndexed { index, shelf ->
             val parent = "$prefix:$index"
-            val items = shelf.items.filter(::availableItem).take(PER_SHELF)
+            val all = shelf.items.filter(::availableItem)
+            val items = if (prefix == RELEASES || prefix.startsWith(MOOD)) all else all.take(PER_SHELF)
             listed[parent] = items.mapNotNull { it.toSongOrNull() }
             items.mapNotNull { item ->
                 val browseId = item.browseId
@@ -615,7 +645,7 @@ class CarLibrary(
     }
 
     private fun hasMoodContent(key: String): Boolean =
-        moodPages[key].orEmpty().any { shelf -> shelf.items.any(::availableItem) }
+        moodPages[key]?.previous().orEmpty().any { shelf -> shelf.items.any(::availableItem) }
 
     private suspend fun browseItems(): List<MediaItem> = buildList {
         if (online() || releases.rows(true).any { shelf -> shelf.items.any(::availableItem) }) add(category(RELEASES, "New releases", AppIcons.NewReleases))
@@ -733,7 +763,6 @@ class CarLibrary(
         category(DOWNLOAD_ALBUMS, "Albums", AppIcons.Album),
         category(DOWNLOAD_ARTISTS, "Artists", AppIcons.Person),
         category(DOWNLOAD_PODCASTS, "Podcasts", AppIcons.Podcasts),
-        category(DOWNLOAD_BOOKS, "Books", AppIcons.MenuBook),
     )
 
     private fun category(id: String, title: String, icon: Int): MediaItem =
@@ -809,7 +838,7 @@ class CarLibrary(
             parent == DOWNLOADS_ALL -> downloadedFiles()
             parent == DOWNLOAD_TRACKS -> downloadedFiles().filter(::isMusic)
             parent.startsWith(DOWNLOADED_LIST) -> downloadedSongs(DownloadedLists.get(parent.removePrefix(DOWNLOADED_LIST)))
-            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles().filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }.asReversed()
+            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles().filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }.sortedBy { Downloads.entries.value[it.videoId]?.addedAt }
             parent.startsWith(DOWNLOAD_ARTIST) -> downloadedFiles().filter { isMusic(it) && it.artist == key(DOWNLOAD_ARTIST) }
             parent.startsWith(DOWNLOAD_SHOW) -> downloadedFiles().filter { isPodcast(it) && showKey(it) == key(DOWNLOAD_SHOW) }
             parent.startsWith(DOWNLOAD_BOOK) -> downloadedChapters(key(DOWNLOAD_BOOK))
@@ -872,9 +901,10 @@ class CarLibrary(
             val chapter = chapters.first()
             Audiobooks.Book(id, chapter.albumName ?: id, chapter.artist)
         }
-        val discover = popular.rows(started.isNotEmpty() || kept.isNotEmpty())
+        if (!online() && kept.isEmpty()) throw java.io.IOException("Books unavailable offline")
+        val discover = if (online()) popular.rows(started.isNotEmpty() || kept.isNotEmpty()) else emptyList()
         val yourBooks = (started + kept).mapTo(hashSetOf()) { it.id }
-        return (started + kept + discover).distinctBy { it.id }.take(MAX_SONGS).map { book ->
+        return (if (online()) started + kept + discover else kept).distinctBy { it.id }.take(MAX_SONGS).map { book ->
             folder(BOOK_PAGE + Uri.encode(book.id), book.title, book.author, book.coverUrl,
                 type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, artworkId = downloadCover(local[book.id].orEmpty()), fallbackIcon = AppIcons.MenuBook,
                 group = if (book.id in yourBooks) "Your books" else "Books to try")
@@ -899,7 +929,8 @@ class CarLibrary(
         }
         val parent = BOOK_PAGE + Uri.encode(id)
         return pageRows(parent, collectionPages, canList(local, requestedId) { it.videoId }) {
-            val page = loadBook(id)
+            val fallback = it || Audiobooks.savedOrder(id).isNotEmpty() || Audiobooks.progress.value.containsKey(id)
+            val page = loadBook(id, if (fallback) BOOK_TIMEOUT_MS else 0L)
             if (Audiobooks.savedOrder(id).isEmpty()) Audiobooks.rememberChapters(id, page.chapters)
             page.chapters.map { it.toSong(page.book) }
         }.ifEmpty { local }
@@ -954,7 +985,8 @@ class CarLibrary(
     internal suspend fun showItems(parentId: String, requestedId: String? = null): List<MediaItem> {
         val id = parentId.removePrefix(PODCAST_SHOW)
         val local = downloadedEpisodes(downloadedFiles().filter { isPodcast(it) && showKey(it) == id })
-        val rows = pageRows(parentId, showPages, canList(local, requestedId) { it.videoId }) {
+        val rows = pageRows(parentId, showPages, canList(local, requestedId) { it.videoId },
+            tryUnvalidated = podcasts.following().any { it.browseId == id }) {
             podcasts.episodesOf(id)
         }.ifEmpty { local }
         return episodes(parentId, rows.take(MAX_SONGS), null)
@@ -1145,6 +1177,7 @@ class CarLibrary(
         const val ROOT = "root"
         private const val DIRECTORY = "browse" // The original one-tab directory ID.
         internal const val BROWSE = "discover"
+        private const val BROWSE_PAGE = "browse-page:"
         internal const val RELEASES = "releases"
         internal const val MOODS = "moods"
         private const val MOOD = "mood:"

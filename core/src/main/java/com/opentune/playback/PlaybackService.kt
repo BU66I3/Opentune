@@ -1043,6 +1043,19 @@ class PlaybackService : MediaLibraryService() {
         }
         // Likes changed anywhere (the app, the widget) show on the heart at once.
         scope.launch { LibraryStore.liked.collect { refreshButtons() } }
+        scope.launch {
+            combine(
+                History.records,
+                com.opentune.data.history.ListenedCollections.plays,
+                Podcasts.progress,
+                com.opentune.data.audiobooks.Audiobooks.progress,
+            ) { _, _, _, _ -> Unit }.collectLatest {
+                // Stores restore separately on startup and often change together during a transition.
+                delay(350)
+                val count = withContext(Dispatchers.IO) { car.children(CarLibrary.RECENT, null).size }
+                mediaSession?.notifyChildrenChanged(CarLibrary.RECENT, count, null)
+            }
+        }
         scope.launch { skipDisliked(player) }
 
         restoreQueue(player)
@@ -1621,8 +1634,6 @@ class PlaybackService : MediaLibraryService() {
                             return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
                         }
                         val song = current.toSong()
-                        PlaybackRequests.startAsVideo(null)
-                        SmartShuffle.clear()
                         player.startSingleSong(song, com.opentune.i18n.Tr.f("{0} radio", song.title))
                     }
                 }
