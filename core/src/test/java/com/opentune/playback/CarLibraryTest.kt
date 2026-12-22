@@ -75,6 +75,10 @@ class CarLibraryTest {
         assertTrue(tiles.none { it.mediaId == CarLibrary.DOWNLOADS })
         // A grid tile with no artwork shows Android Auto's broken-image triangle.
         assertTrue(tiles.all { it.mediaMetadata.artworkUri != null })
+        assertEquals(
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_GRID_ITEM,
+            tiles.single { it.mediaId == CarLibrary.PODCASTS }.mediaMetadata.extras?.getInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM),
+        )
         assertTrue(tiles.any { it.mediaId == CarLibrary.PODCASTS })
         assertTrue(tiles.any { it.mediaId == CarLibrary.BOOKS })
         val playlists = car.children(tiles.single { it.mediaMetadata.title == "Playlists" }.mediaId, null)
@@ -281,14 +285,66 @@ class CarLibraryTest {
             assertTrue(car.children(CarLibrary.DOWNLOAD_TRACKS, null).none { it.mediaId.endsWith(episode.videoId) || it.mediaId.endsWith(book.videoId) })
             for ((parent, id) in listOf(show.mediaId to episode.videoId, bookFolder.mediaId to book.videoId)) {
                 val row = car.children(parent, null).single()
+                assertEquals(MediaConstants.EXTRAS_VALUE_STATUS_DOWNLOADED,
+                    row.mediaMetadata.extras?.getLong(MediaConstants.EXTRAS_KEY_DOWNLOAD_STATUS))
                 val cold = CarLibrary(context).resolve(listOf(row), 0, 0L)
                 assertEquals(id, cold.mediaItems.single().mediaId)
                 assertEquals(android.net.Uri.fromFile(file), cold.mediaItems.single().localConfiguration?.uri)
+                val added = CarLibrary(context).toQueueItem(row)
+                assertEquals(id, added.mediaId)
+                assertEquals(android.net.Uri.fromFile(file), added.localConfiguration?.uri)
             }
+            assertEquals(book.videoId, car.toQueueItem(book.toMediaItem()).mediaId)
         } finally {
             file.delete()
             audio.forEach { song -> downloads.put(song.videoId) { it!!.copy(state = com.opentune.data.download.DownloadState.FAILED) } }
         }
+    }
+
+    @Test
+    fun downloadsPastTheFirstHundredRemainReachableAndKeepTheirQueue() = runBlocking {
+        val downloads = com.opentune.data.download.Downloads
+        val file = java.io.File(context.cacheDir, "large-car-list").apply { writeText("local audio") }
+        val ids = (1..101).map { "large-car-$it" }
+        val listId = "PL-large-car-list"
+        ids.forEach { id ->
+            downloads.put(id) {
+                com.opentune.data.download.DownloadEntry(com.opentune.data.library.SongRef(id, id, "Artist"),
+                    com.opentune.data.download.DownloadState.DONE, path = file.path)
+            }
+        }
+        com.opentune.data.download.DownloadedLists.save(listId, "Big list", "", null, ids)
+        try {
+            val pages = car.children(CarLibrary.DOWNLOADED_LIST + listId, null)
+            assertEquals(2, pages.size)
+            assertTrue(pages.all { it.mediaMetadata.isBrowsable == true })
+            val item = car.children(pages.last().mediaId, null).single()
+            val restored = CarLibrary(context).resolve(listOf(item), 0, 0)
+            assertEquals(100, restored.startIndex)
+            assertEquals(ids, restored.mediaItems.map { it.mediaId })
+            assertTrue(restored.mediaItems.all { it.localConfiguration?.uri == android.net.Uri.fromFile(file) })
+        } finally {
+            com.opentune.data.download.DownloadedLists.remove(listId)
+            file.delete()
+            ids.forEach { id -> downloads.put(id) { it!!.copy(state = com.opentune.data.download.DownloadState.FAILED) } }
+        }
+    }
+
+    @Test
+    fun continueBooksExcludesAKnownFinishedBookAfterReloadingProgress() = runBlocking {
+        val books = com.opentune.data.audiobooks.Audiobooks
+        books.init(context)
+        val first = "book:carFinished/01.mp3"
+        val last = "book:carFinished/02.mp3"
+        books.rememberChapters("carFinished", listOf(
+            com.opentune.data.audiobooks.Audiobooks.Chapter(first, 1, "First", 60_000),
+            com.opentune.data.audiobooks.Audiobooks.Chapter(last, 2, "Last", 60_000),
+        ))
+        books.save(first, 60_000L, "A book", "Reader", reachedEnd = true)
+        assertTrue(car.homeResumeItems().any { it.mediaId == "${CarLibrary.BOOK_CONTINUE}|$first" })
+        books.save(last, 60_000L, "A book", "Reader", reachedEnd = true)
+        books.init(context)
+        assertTrue(car.homeResumeItems().none { it.mediaId.startsWith("${CarLibrary.BOOK_CONTINUE}|book:carFinished/") })
     }
 
     @Test
@@ -349,8 +405,9 @@ class CarLibraryTest {
     @Test
     fun libraryOpensLiked() = runBlocking {
         val library = car.children(CarLibrary.LIBRARY, null)
-        assertEquals(CarLibrary.LIKED, library.first().mediaId)
-        val liked = car.children(CarLibrary.LIKED, null)
+        val playlists = car.children(library.single { it.mediaMetadata.title == "Playlists" }.mediaId, null)
+        assertEquals(CarLibrary.LIKED, playlists.first().mediaId)
+        val liked = car.children(playlists.first().mediaId, null)
         assertEquals(songs.map { "${CarLibrary.LIKED}|${it.videoId}" }, liked.map { it.mediaId })
         assertTrue(liked.all { it.mediaMetadata.isPlayable == true })
         // Artwork goes through the app's content provider, which Android Auto can read.

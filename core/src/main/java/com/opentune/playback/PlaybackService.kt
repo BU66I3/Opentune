@@ -1621,9 +1621,9 @@ class PlaybackService : MediaLibraryService() {
             mediaSession: MediaSession,
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>,
-        ): ListenableFuture<MutableList<MediaItem>> = Futures.immediateFuture(
-            mediaItems.map(car::toQueueItem).toMutableList(),
-        )
+        ): ListenableFuture<MutableList<MediaItem>> = scope.future {
+            mediaItems.map(car::toQueueItem).toMutableList()
+        }
 
         override fun onSetMediaItems(
             mediaSession: MediaSession,
@@ -2017,7 +2017,14 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION) saveBookChapter(oldPosition.mediaItem, oldPosition.positionMs, reachedEnd = true)
+        }
+
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == Player.STATE_ENDED) {
+                mediaSession?.player?.let { saveBookChapter(it.currentMediaItem, it.currentPosition, reachedEnd = true) }
+            }
             publishSongPlaying()
             watchStall(playbackState)
             watchVideoStall(playbackState)
@@ -2285,11 +2292,20 @@ class PlaybackService : MediaLibraryService() {
     private fun saveEpisodePosition(player: Player) {
         val id = player.currentMediaItem?.mediaId ?: return
         val duration = player.duration.takeIf { it > 0 } ?: 0L
-        if (com.opentune.data.audiobooks.Audiobooks.isChapter(id)) {
-            val meta = player.currentMediaItem?.mediaMetadata
-            com.opentune.data.audiobooks.Audiobooks.save(id, player.currentPosition, meta?.albumTitle?.toString().orEmpty(), meta?.artist?.toString().orEmpty())
-        } else if (Podcasts.isEpisode(id)) Podcasts.savePosition(id, player.currentPosition, duration)
+        if (saveBookChapter(player.currentMediaItem, player.currentPosition, player.playbackState == Player.STATE_ENDED)) return
+        if (Podcasts.isEpisode(id)) Podcasts.savePosition(id, player.currentPosition, duration)
         else com.opentune.data.library.ResumePoints.save(id, player.currentPosition, duration)
+    }
+
+    private fun saveBookChapter(item: MediaItem?, positionMs: Long, reachedEnd: Boolean): Boolean {
+        val id = item?.mediaId ?: return false
+        if (!com.opentune.data.audiobooks.Audiobooks.isChapter(id)) return false
+        val metadata = item.mediaMetadata
+        com.opentune.data.audiobooks.Audiobooks.save(
+            id, positionMs.coerceAtLeast(0), metadata.albumTitle?.toString().orEmpty(),
+            metadata.artist?.toString().orEmpty(), reachedEnd,
+        )
+        return true
     }
 
     /** A track counts as played after 30 seconds, or half its length if shorter. */

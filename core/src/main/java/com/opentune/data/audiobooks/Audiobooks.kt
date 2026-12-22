@@ -35,7 +35,24 @@ object Audiobooks {
     // ---- Where each book is up to ----------------------------------------------
 
     /** How far into a book: the chapter, the place in it, and the book's name for the shelf. */
-    data class Progress(val bookId: String, val chapterId: String, val positionMs: Long, val updatedAt: Long, val title: String, val author: String)
+    data class Progress(
+        val bookId: String,
+        val chapterId: String,
+        val positionMs: Long,
+        val updatedAt: Long,
+        val title: String,
+        val author: String,
+        val lastChapterId: String? = null,
+        val finished: Boolean = false,
+    )
+
+    private val lastChapters = object : LinkedHashMap<String, String>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > MAX_BOOKS
+    }
+
+    internal fun rememberChapters(bookId: String, chapters: List<Chapter>) {
+        chapters.lastOrNull()?.let { last -> synchronized(lastChapters) { lastChapters[bookId] = last.id } }
+    }
 
     private var prefs: android.content.SharedPreferences? = null
     private val _progress = kotlinx.coroutines.flow.MutableStateFlow<Map<String, Progress>>(emptyMap())
@@ -47,20 +64,31 @@ object Audiobooks {
         _progress.value = runCatching {
             val arr = JSONArray(p.getString("progress", "[]"))
             (0 until arr.length()).map { arr.getJSONObject(it) }.associate { o ->
-                o.getString("book") to Progress(o.getString("book"), o.getString("chapter"), o.getLong("pos"), o.getLong("at"), o.optString("title"), o.optString("author"))
+                val book = o.getString("book")
+                book to Progress(
+                    book, o.getString("chapter"), o.getLong("pos"), o.getLong("at"),
+                    o.optString("title"), o.optString("author"),
+                    o.optString("lastChapter").takeIf { it.isNotEmpty() }, o.optBoolean("finished"),
+                )
             }
         }.getOrDefault(emptyMap())
     }
 
     /** Remembers where [chapterId] is up to, from the player as it plays. */
-    fun save(chapterId: String, positionMs: Long, title: String, author: String) {
+    fun save(chapterId: String, positionMs: Long, title: String, author: String, reachedEnd: Boolean = false) {
         val book = bookOf(chapterId)
         val known = _progress.value[book]
-        _progress.value = (_progress.value + (book to Progress(book, chapterId, positionMs, System.currentTimeMillis(), known?.title ?: title, known?.author ?: author)))
-            .values.sortedByDescending { it.updatedAt }.take(MAX_BOOKS).associateBy { it.bookId }
+        val last = synchronized(lastChapters) { lastChapters[book] } ?: known?.lastChapterId
+        val finished = chapterId == last && (reachedEnd || (known?.finished == true && positionMs >= known.positionMs))
+        val progress = Progress(book, chapterId, positionMs, System.currentTimeMillis(), known?.title ?: title,
+            known?.author ?: author, lastChapterId = last, finished = finished)
+        _progress.value = (_progress.value + (book to progress)).values.sortedByDescending { it.updatedAt }
+            .take(MAX_BOOKS).associateBy { it.bookId }
         val arr = JSONArray()
         _progress.value.values.forEach { p ->
-            arr.put(JSONObject().put("book", p.bookId).put("chapter", p.chapterId).put("pos", p.positionMs).put("at", p.updatedAt).put("title", p.title).put("author", p.author))
+            arr.put(JSONObject().put("book", p.bookId).put("chapter", p.chapterId).put("pos", p.positionMs)
+                .put("at", p.updatedAt).put("title", p.title).put("author", p.author)
+                .put("lastChapter", p.lastChapterId).put("finished", p.finished))
         }
         prefs?.edit()?.putString("progress", arr.toString())?.apply()
     }
@@ -115,7 +143,9 @@ object Audiobooks {
         val root = JSONObject(get("$ARCHIVE/metadata/${Uri.encode(id)}"))
         val meta = root.getJSONObject("metadata")
         val book = Book(id, clean(text(meta, "title")).ifEmpty { id }, cleanAuthor(text(meta, "creator")), text(meta, "runtime").ifEmpty { null })
-        BookPage(book, text(meta, "description").ifEmpty { null }?.let(::stripHtml), null, chapters(id, root.getJSONArray("files")))
+        val chapters = chapters(id, root.getJSONArray("files"))
+        rememberChapters(id, chapters)
+        BookPage(book, text(meta, "description").ifEmpty { null }?.let(::stripHtml), null, chapters)
     }
 
     internal fun chapters(id: String, files: JSONArray): List<Chapter> {
