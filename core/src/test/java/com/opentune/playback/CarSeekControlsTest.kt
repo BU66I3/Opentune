@@ -56,6 +56,29 @@ class CarSeekControlsTest {
     }
 
     @Test
+    fun carOverflowTracksRepeatAndKeepsMusicActionsOffSpokenItems() {
+        val like = CommandButton.Builder(CommandButton.ICON_HEART_UNFILLED)
+            .setSessionCommand(androidx.media3.session.SessionCommand("test.like", android.os.Bundle.EMPTY)).build()
+        val shuffle = CommandButton.Builder(CommandButton.ICON_SHUFFLE_OFF)
+            .setSessionCommand(androidx.media3.session.SessionCommand("test.shuffle", android.os.Bundle.EMPTY)).build()
+        val song = MediaItem.Builder().setMediaId("aaaaaaaaaa1").build()
+        val episode = MediaItem.Builder().setMediaId("pod:example").build()
+        val chapter = MediaItem.Builder().setMediaId("book:example/two.mp3").build()
+        val modes = listOf(Player.REPEAT_MODE_OFF, Player.REPEAT_MODE_ALL, Player.REPEAT_MODE_ONE)
+        val icons = listOf(CommandButton.ICON_REPEAT_OFF, CommandButton.ICON_REPEAT_ALL, CommandButton.ICON_REPEAT_ONE)
+        modes.forEachIndexed { index, mode ->
+            val layout = CarSeekControls.layout(song, true, mode, like, shuffle)
+            assertEquals(listOf(shuffle.icon, like.icon, icons[index], CommandButton.ICON_RADIO), layout.map { it.icon })
+            assertEquals(modes[(index + 1) % modes.size], nextRepeatMode(mode))
+        }
+        for (item in listOf(episode, chapter)) {
+            val layout = CarSeekControls.layout(item, true, Player.REPEAT_MODE_OFF, like, shuffle)
+            assertEquals(listOf(CommandButton.ICON_SKIP_BACK_10, CommandButton.ICON_SKIP_FORWARD_10,
+                like.icon, CommandButton.ICON_REPEAT_OFF), layout.map { it.icon })
+        }
+    }
+
+    @Test
     fun seekIsTenSecondsAndStaysInsideTheCurrentItem() {
         assertEquals(10_000L, CarSeekControls.position(20_000L, 60_000L, forward = false))
         assertEquals(30_000L, CarSeekControls.position(20_000L, 60_000L, forward = true))

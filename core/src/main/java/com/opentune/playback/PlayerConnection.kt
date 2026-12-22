@@ -437,22 +437,14 @@ class PlayerConnection(private val context: Context) {
         _source.value = source
         endSmartShuffle()
         SmartShuffle.clear()
-        val kept = handQueued(controller)
         beforeShuffle = null
         beforeSmart = null
         // A long list still landing behind the last playAll stops here: its songs belong to that queue, not this one.
         queueStamp++
-        controller.setMediaItems((listOf(song.copy(queueTier = QueueTier.CONTEXT, queueSource = source)) + kept).map { it.toMediaItem() }, 0, 0L)
-        controller.prepare()
-        controller.play()
+        controller.startSingleSong(song, source)
     }
 
     private fun tiers(controller: MediaController) = (0 until controller.mediaItemCount).map { controller.getMediaItemAt(it).queueTier }
-
-    /** The songs queued by hand still to come, which starting something else keeps. */
-    private fun handQueued(controller: MediaController): List<Song> =
-        if (controller.mediaItemCount == 0) emptyList()
-        else QueueTimeline.upcomingUser(tiers(controller), controller.currentMediaItemIndex).map { controller.getMediaItemAt(it).toSong() }
 
     /**
      * Replaces the queue with [songs], starting at [startIndex]. With
@@ -506,7 +498,7 @@ class PlayerConnection(private val context: Context) {
         }.let { o ->
             // Songs queued by hand come right after the first song. Smart shuffle
             // slots its picks by position, so it starts on the list alone.
-            val kept = if (mixing || !keepQueued) emptyList() else handQueued(controller)
+            val kept = if (mixing || !keepQueued) emptyList() else controller.handQueued()
             if (kept.isEmpty()) o else {
                 val at = (if (shuffled) 0 else startIndex.coerceIn(o.indices)) + 1
                 o.take(at) + kept + o.drop(at)
@@ -895,11 +887,7 @@ class PlayerConnection(private val context: Context) {
     /** Off, then repeat the whole queue, then repeat the current track. */
     fun cycleRepeatMode() {
         val controller = controller ?: return
-        controller.repeatMode = when (controller.repeatMode) {
-            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
-            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
-            else -> Player.REPEAT_MODE_OFF
-        }
+        controller.repeatMode = nextRepeatMode(controller.repeatMode)
     }
 
     /** Queues [song] right after the current track. */
@@ -1187,4 +1175,26 @@ object AppOnScreen {
     suspend fun awaitShown() {
         if (!shown.value) shown.first { it }
     }
+}
+
+internal fun nextRepeatMode(mode: Int): Int = when (mode) {
+    Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+    Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+    else -> Player.REPEAT_MODE_OFF
+}
+
+/** The songs queued by hand still to come, which starting something else keeps. */
+private fun Player.handQueued(): List<Song> {
+    if (mediaItemCount == 0) return emptyList()
+    val tiers = (0 until mediaItemCount).map { getMediaItemAt(it).queueTier }
+    return QueueTimeline.upcomingUser(tiers, currentMediaItemIndex).map { getMediaItemAt(it).toSong() }
+}
+
+/** The song menu and car radio action both seed autoplay and keep hand-queued songs. */
+internal fun Player.startSingleSong(song: Song, source: String?) {
+    val kept = handQueued()
+    val seed = song.copy(queueTier = QueueTier.CONTEXT, queueSource = source)
+    setMediaItems((listOf(seed) + kept).map { it.toMediaItem() }, 0, 0L)
+    prepare()
+    play()
 }
