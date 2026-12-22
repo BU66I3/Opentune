@@ -91,6 +91,7 @@ class CarLibrary(
     private val fallbackPages = ConcurrentHashMap.newKeySet<String>()
 
     internal var online: () -> Boolean = AppSettings::isOnline
+    internal var elapsedMs: () -> Long = android.os.SystemClock::elapsedRealtime
     internal var loadBook: suspend (String, Long) -> Audiobooks.BookPage = { id, timeout -> Audiobooks.book(id, timeout) }
     internal var loadPopular: suspend (Long) -> List<Audiobooks.Book> = { Audiobooks.popular(timeoutMs = it) }
     private val popular = BrowseCache(BOOKS) { loadPopular(if (it) BOOK_TIMEOUT_MS else 0L) }
@@ -106,13 +107,13 @@ class CarLibrary(
 
         fun previous(): List<T> = cached()?.rows.orEmpty()
 
-        private fun fresh() = cached()?.takeIf { System.currentTimeMillis() - it.time < BROWSE_FRESH_MS }?.rows
+        private fun fresh() = cached()?.takeIf { elapsedMs() - it.time < BROWSE_FRESH_MS }?.rows
 
         private suspend fun refresh(hasFallback: Boolean) = mutex.withLock {
             val owner = LibraryCache.owner()
             fresh() ?: load(hasFallback).also {
                 if (owner != LibraryCache.owner()) throw java.io.IOException("Account changed while loading")
-                saved = CachedRows(owner, System.currentTimeMillis(), it)
+                saved = CachedRows(owner, elapsedMs(), it)
             }
         }
 
@@ -121,6 +122,7 @@ class CarLibrary(
             if (!online() && !tryUnvalidated) return cached
             fresh()?.let { return it }
             if (!hasLocal && cached.isEmpty()) return refresh(false)
+            if (background == null && !hasLocal) return loadOr(cached) { refresh(true) }
             if (!mutex.isLocked) background?.launch(Dispatchers.IO) {
                 val refreshed = loadOr(cached) { refresh(true) }
                 if (refreshed != cached) withContext(Dispatchers.Main) {
@@ -528,6 +530,8 @@ class CarLibrary(
         return MediaSession.MediaItemsWithStartPosition(filtered(songs).map { it.toMediaItem() }, 0, 0L)
     }
 
+    private fun hiddenRef(ref: com.opentune.data.library.SongRef) = hideExplicit() && ref.explicit == true
+
     private fun playable(id: String): Boolean =
         online() || LocalMusic.isLocal(id) || Downloads.fileFor(id) != null
 
@@ -540,8 +544,9 @@ class CarLibrary(
     private fun availableCollection(id: String): Boolean {
         if (online() || DownloadedLists.get(id)?.songIds?.any(::playable) == true) return true
         val owner = LibraryCache.owner()
+        if (!AppSettings.library.value.cachePlaylists) return false
         val key = owner to id
-        val now = android.os.SystemClock.elapsedRealtime()
+        val now = elapsedMs()
         val tracks = LibraryCache.peek(id, owner)?.collection?.songs?.map { it.videoId }
             ?: offlineAlbums[key]?.takeIf { now - it.first < 30_000L }?.second
             ?: LibraryCache.collection(id, owner)?.songs.orEmpty().map { it.videoId }.also {
@@ -614,12 +619,13 @@ class CarLibrary(
         return shelfRows(parent, shelves)
     }
 
-    private fun shelfRows(prefix: String, shelves: List<HomeShelf>): List<MediaItem> =
-        (if (prefix == RELEASES || prefix.startsWith(MOOD)) shelves else shelves.take(MAX_SHELVES))
-            .flatMapIndexed { index, shelf ->
+    private fun shelfRows(prefix: String, shelves: List<HomeShelf>): List<MediaItem> {
+        val browse = prefix == RELEASES || prefix.startsWith(MOOD)
+        val sections = if (browse) shelves else shelves.take(MAX_SHELVES)
+        return sections.flatMapIndexed { index, shelf ->
             val parent = "$prefix:$index"
             val all = shelf.items.filter(::availableItem)
-            val items = if (prefix == RELEASES || prefix.startsWith(MOOD)) all else all.take(PER_SHELF)
+            val items = if (browse) all else all.take(PER_SHELF)
             listed[parent] = items.mapNotNull { it.toSongOrNull() }
             items.mapNotNull { item ->
                 val browseId = item.browseId
@@ -627,6 +633,7 @@ class CarLibrary(
                 else item.toSongOrNull()?.let { song(parent, it, group = shelf.title) }
             }
         }
+    }
 
     private fun recentItems(): List<MediaItem> {
         val records = LibraryStore.hidden.value.records(History.records.value)
@@ -695,9 +702,9 @@ class CarLibrary(
         if (limit == 2 || limit == 3) add(category(BROWSE, "Browse", AppIcons.Explore))
         add(category(DOWNLOADS, "Downloaded", AppIcons.DownloadDone))
         if (!online()) {
-            if (LibraryStore.liked.value.any { playable(it.videoId) }) add(category(LIKED, "Liked songs", AppIcons.Favorite))
+            if (LibraryStore.liked.value.any { !hiddenRef(it) && playable(it.videoId) }) add(category(LIKED, "Liked songs", AppIcons.Favorite))
             val files = downloadedFiles()
-            if (downloadedLists(BrowseType.PLAYLIST).isNotEmpty() || LibraryStore.playlists.value.any { list -> list.songs.any { playable(it.videoId) } }) {
+            if (files.any(::isMusic) || LibraryStore.playlists.value.any { list -> list.songs.any { playable(it.videoId) } }) {
                 add(category(PLAYLISTS, "Playlists", AppIcons.QueueMusic))
             }
             if (files.any { isMusic(it) && !it.albumName.isNullOrBlank() } || downloadedLists(BrowseType.ALBUM).isNotEmpty()) {
@@ -721,7 +728,7 @@ class CarLibrary(
         val icon = AppIcons.QueueMusic
         if (!online()) addAll(downloadedLists(BrowseType.PLAYLIST))
         val local = LibraryStore.playlists.value
-        local.filter { online() || it.songs.any { ref -> playable(ref.videoId) } }.forEach { playlist ->
+        local.filter { online() || it.songs.any { ref -> !hiddenRef(ref) && playable(ref.videoId) } }.forEach { playlist ->
             add(folder("$PLAYLIST${playlist.id}", playlist.name, artwork = playlist.coverUrl ?: playlist.songs.firstOrNull()?.thumbnailUrl,
                 type = MediaMetadata.MEDIA_TYPE_PLAYLIST, fallbackIcon = icon))
         }
@@ -783,8 +790,12 @@ class CarLibrary(
     private fun category(id: String, title: String, icon: Int): MediaItem =
         folder(id, title, fallbackIcon = icon, itemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_CATEGORY_GRID_ITEM)
 
-    private fun downloadedFiles(): List<Song> = filtered(Downloads.doneNow().sortedByDescending { it.addedAt }
-        .filter { Downloads.fileFor(it.song.videoId) != null }.map { it.song.toSong() })
+    private fun downloadedFiles(oldestFirst: Boolean = false): List<Song> {
+        val files = Downloads.doneNow()
+        // Sort the snapshot directly. Reversing the newest-first list would also reverse ties.
+        val ordered = if (oldestFirst) files.sortedBy { it.addedAt } else files.sortedByDescending { it.addedAt }
+        return filtered(ordered.filter { Downloads.fileFor(it.song.videoId) != null }.map { it.song.toSong() })
+    }
 
     private fun downloadedLists(type: BrowseType): List<MediaItem> = buildList {
         if (type == BrowseType.PLAYLIST) {
@@ -853,7 +864,7 @@ class CarLibrary(
             parent == DOWNLOADS_ALL -> downloadedFiles()
             parent == DOWNLOAD_TRACKS -> downloadedFiles().filter(::isMusic)
             parent.startsWith(DOWNLOADED_LIST) -> downloadedSongs(DownloadedLists.get(parent.removePrefix(DOWNLOADED_LIST)))
-            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles().filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }.sortedBy { Downloads.entries.value[it.videoId]?.addedAt }
+            parent.startsWith(DOWNLOAD_ALBUM) -> downloadedFiles(oldestFirst = true).filter { isMusic(it) && albumKey(it) == key(DOWNLOAD_ALBUM) }
             parent.startsWith(DOWNLOAD_ARTIST) -> downloadedFiles().filter { isMusic(it) && it.artist == key(DOWNLOAD_ARTIST) }
             parent.startsWith(DOWNLOAD_SHOW) -> downloadedFiles().filter { isPodcast(it) && showKey(it) == key(DOWNLOAD_SHOW) }
             parent.startsWith(DOWNLOAD_BOOK) -> downloadedChapters(key(DOWNLOAD_BOOK))

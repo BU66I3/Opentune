@@ -1052,6 +1052,8 @@ class PlaybackService : MediaLibraryService() {
             ) { _, _, _, _ -> Unit }.collectLatest {
                 // Stores restore separately on startup and often change together during a transition.
                 delay(350)
+                val session = mediaSession ?: return@collectLatest
+                if (session.getSubscribedControllers(CarLibrary.RECENT).isEmpty()) return@collectLatest
                 val count = withContext(Dispatchers.IO) { car.children(CarLibrary.RECENT, null).size }
                 mediaSession?.notifyChildrenChanged(CarLibrary.RECENT, count, null)
             }
@@ -1306,16 +1308,20 @@ class PlaybackService : MediaLibraryService() {
         player.device = device
         val session = remoteSession
         if (session == null) {
+            val buttons = remoteButtons(device)
             remoteSession = MediaSession.Builder(this, player)
                 .setId("connect")
                 .apply { PlaybackHooks.sessionArtwork?.let { setBitmapLoader(it(this@PlaybackService)) } }
                 .setSessionActivity(sessionActivity)
                 .setCallback(remoteCallback)
-                .setMediaButtonPreferences(remoteButtons(device))
+                .setMediaButtonPreferences(buttons)
                 .build()
-                .also { addSession(it) }
+                .also {
+                    lastRemoteButtons = it to buttons
+                    addSession(it)
+                }
         } else {
-            session.setMediaButtonPreferences(remoteButtons(device))
+            refreshRemoteButtons(session)
         }
     }
 
@@ -1364,7 +1370,7 @@ class PlaybackService : MediaLibraryService() {
                 ACTION_SHUFFLE -> com.opentune.data.connect.Connect.toggleShuffle()
                 else -> return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
             }
-            session.setMediaButtonPreferences(remoteButtons(device))
+            refreshRemoteButtons(session)
             return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
         }
     }
@@ -1374,6 +1380,7 @@ class PlaybackService : MediaLibraryService() {
         val session = remoteSession ?: return
         val local = mediaSession
         remoteSession = null
+        lastRemoteButtons = null
         // Into the foreground on the phone's own song while the other session still holds it there.
         if (handOver && local != null) super.onUpdateNotification(local, true)
         removeSession(session)
@@ -1532,6 +1539,7 @@ class PlaybackService : MediaLibraryService() {
         soundEffects = null
         remoteSession?.release()
         remoteSession = null
+        lastRemoteButtons = null
         remotePlayer?.release()
         remotePlayer = null
         PlaybackRequests.heardPosition = null
@@ -1927,6 +1935,13 @@ class PlaybackService : MediaLibraryService() {
     private val controllerButtons = mutableMapOf<MediaSession.ControllerInfo, Pair<Boolean, List<CommandButton>>>()
     private var lastRemoteButtons: Pair<MediaSession, List<CommandButton>>? = null
 
+    private fun refreshRemoteButtons(session: MediaSession) {
+        val buttons = remoteButtons(remotePlayer?.device)
+        if (lastRemoteButtons == (session to buttons)) return
+        lastRemoteButtons = session to buttons
+        session.setMediaButtonPreferences(buttons)
+    }
+
     private fun refreshButtons(excluding: MediaSession.ControllerInfo? = null) {
         mediaSession?.let { session ->
             if (buttonSession !== session) {
@@ -1957,13 +1972,7 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         }
-        remoteSession?.let { remote ->
-            val buttons = remoteButtons(remotePlayer?.device)
-            if (lastRemoteButtons != (remote to buttons)) {
-                lastRemoteButtons = remote to buttons
-                remote.setMediaButtonPreferences(buttons)
-            }
-        } ?: run { lastRemoteButtons = null }
+        remoteSession?.let(::refreshRemoteButtons)
         com.opentune.data.AppHooks.onPlayerChanged(this, mediaSession?.player)
     }
 

@@ -360,6 +360,54 @@ class CarLibraryTest {
     }
 
     @Test
+    fun moodPagesRefreshAfterExpiryAndSurviveARefreshFailure() = runBlocking {
+        var now = 0L
+        var calls = 0
+        car.elapsedMs = { now }
+        car.loadMood = { _, _ ->
+            calls++
+            if (calls == 3) throw IOException("Weak signal")
+            listOf(com.opentune.data.model.HomeShelf("Mood", listOf(ShelfItem("Track $calls", "Artist", null, "track$calls", null))))
+        }
+        suspend fun title() = car.children("mood:calm:quiet", null).single().mediaMetadata.title
+        assertEquals("Track 1", title())
+        assertEquals("Track 1", title())
+        now += 601_000
+        assertEquals("Track 2", title())
+        now += 601_000
+        assertEquals("Track 2", title())
+        assertEquals("Track 4", title())
+    }
+
+    @Test
+    fun offlineRecentsAndShortcutsFindAnAlbumAfterMemoryIsCleared() = runBlocking {
+        val cache = com.opentune.data.library.LibraryCache
+        val store = com.opentune.data.history.ListenedCollections
+        val id = "MPREb_album"
+        val enabled = AppSettings.library.value.cachePlaylists
+        AppSettings.updateLibrary { it.copy(cachePlaylists = true) }
+        cache.init(context)
+        store.init(context)
+        try {
+            cache.save(com.opentune.data.Collection(id, "Saved", "Artist", null, songs), cache.owner())
+            cache.dropMemory()
+            assertNull(cache.peek(id))
+            store.played(id, "Saved", "Artist", null)
+            car.online = { false }
+            withDownloadedFiles(listOf(songs.first().videoId)) {
+                assertTrue(car.children(CarLibrary.RECENT, null).any { it.mediaId.endsWith(id) })
+                cache.dropMemory()
+                assertTrue(car.children(CarLibrary.HOME, null).any { it.mediaId.endsWith(id) })
+                assertNull(cache.peek(id))
+            }
+        } finally {
+            store.clear()
+            cache.clearPlaylists()
+            AppSettings.updateLibrary { it.copy(cachePlaylists = enabled) }
+        }
+    }
+
+    @Test
     fun browseOfflineWithoutCacheReportsAnError() = runBlocking {
         car.online = { false }
         try {
