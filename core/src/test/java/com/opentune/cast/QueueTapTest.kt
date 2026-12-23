@@ -77,6 +77,7 @@ class QueueTapTest {
         @Volatile var sayMs = 0L
         /** How long before a command is carried out. */
         @Volatile var slow: (command: String) -> Long = { 0L }
+        @Volatile var refuseBatch = false
         @Volatile var dropLast = false
         @Volatile var dropFirst = false
         @Volatile var failFirstFullRead = false
@@ -140,6 +141,7 @@ class QueueTapTest {
                     val media = args.getJSONArray("media")
                     val added = (0 until media.length()).map { Item("q${made++}", media.getString(it)) }
                     val option = args.getString("option")
+                    if (refuseBatch && option == "add") throw java.io.IOException("Batch refused")
                     if (competingAppend && option == "add") {
                         items += Item("other", added.single().uri)
                         tell("queue_items_updated")
@@ -342,7 +344,54 @@ class QueueTapTest {
         player.removeMediaItem(1)
         waitUntil { ma.songs() == listOf("a", "c") && shown() == ma.songs() }
         val phone = takeBack()
-        assertEquals(listOf("a", "c"), (0 until phone.mediaItemCount).map { phone.getMediaItemAt(it).mediaId.substringBefore('0') })
+        assertEquals(listOf("a", "c", "d"), phone.names())
+    }
+
+    private fun Player.names() = (0 until mediaItemCount).map { getMediaItemAt(it).mediaId.substringBefore('0') }
+
+    @Test fun phoneOnlyAndFailedPreparationKeepTheirPlaces() = casting(
+        "a" to CONTEXT, "tg:private" to USER, "subsonic:missing" to CONTEXT, "d" to AUTOPLAY, arrived = false,
+    ) {
+        waitUntil { shown() == listOf("a", "d") }
+        tap(1)
+        waitUntil { player.currentMediaItemIndex == 1 }
+        val phone = takeBack()
+        assertEquals(listOf("a", "tg:private", "subsonic:missing", "d"), phone.names())
+        assertEquals(3, phone.currentMediaItemIndex)
+        assertEquals(USER, phone.getMediaItemAt(1).queueTier)
+    }
+
+    @Test fun refusedBatchStaysOnThePhone() = casting(
+        "a" to CONTEXT, "b" to USER, "c" to AUTOPLAY, arrived = false,
+    ) {
+        ma.refuseBatch = true
+        waitUntil { ma.sent("player_queues/play_media") >= 2 && shown() == listOf("a") }
+        assertEquals(listOf("a", "b", "c"), takeBack().names())
+    }
+
+    @Test fun removedPhoneOnlySongDoesNotReturn() = casting(
+        "a" to CONTEXT, "tg:skipped" to CONTEXT, "c" to CONTEXT, arrived = false,
+    ) {
+        player.removeMediaItem(1)
+        waitUntil { ma.songs() == listOf("a", "c") && shown() == ma.songs() }
+        assertEquals(listOf("a", "c"), takeBack().names())
+    }
+
+    @Test fun skippedSongFollowsTheNearestRemainingPredecessor() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "tg:private" to USER, "d" to CONTEXT, arrived = false,
+    ) {
+        waitUntil { shown() == listOf("a", "b", "d") }
+        player.removeMediaItem(1)
+        waitUntil { ma.songs() == listOf("a", "d") && shown() == ma.songs() }
+        assertEquals(listOf("a", "tg:private", "d"), takeBack().names())
+    }
+
+    @Test fun insertBeforeMissingRowUsesNextSpeakerRow() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "tg:skipped" to USER, "c" to CONTEXT, arrived = false,
+    ) {
+        player.addMediaItem(2, song("x", USER))
+        waitUntil { ma.songs() == listOf("a", "b", "x", "c") }
+        assertEquals(listOf("a", "b", "x", "c"), ma.songs())
     }
 
     @Test fun insertBeforeARowInAPagedQueue() = casting("a" to CONTEXT, "b" to CONTEXT) {
