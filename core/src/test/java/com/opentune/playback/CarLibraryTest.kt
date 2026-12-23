@@ -562,12 +562,14 @@ class CarLibraryTest {
     fun unvalidatedShowReturnsDownloadsThenPublishesLiveRows() = runBlocking {
         val fake = FakePodcasts()
         val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        val calls = java.util.concurrent.atomic.AtomicInteger()
         val changed = kotlinx.coroutines.CompletableDeferred<String>()
         val release = kotlinx.coroutines.CompletableDeferred<Unit>()
         val browser = CarLibrary(context, background = scope, onRowsChanged = { key, _ -> changed.complete(key) })
         browser.online = { false }
         browser.podcasts = object : PodcastSource by fake {
             override suspend fun episodesOf(browseId: String): List<PodcastEpisode> {
+                calls.incrementAndGet()
                 release.await()
                 return fake.episodesOf(browseId)
             }
@@ -585,7 +587,8 @@ class CarLibraryTest {
                     }
                 }
                 assertEquals(parent, changed.await())
-                assertEquals(2, browser.showItems(parent).size)
+                repeat(2) { assertEquals(2, browser.showItems(parent).size) }
+                assertEquals(1, calls.get())
             }
         } finally {
             scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
@@ -618,10 +621,63 @@ class CarLibraryTest {
         val tile = browser.homeResumeItems().first()
         assertEquals("First", tile.mediaMetadata.subtitle)
         val resumed = browser.resolve(listOf(tile), 0, 0L, currentItem = hidden.toMediaItem())
-        for (result in listOf(resumed, requireNotNull(browser.restoredQueue(saved)))) {
-            assertEquals(songs.first().videoId, result.mediaItems.single().mediaId)
-            assertEquals(0, result.startIndex)
-            assertEquals(0L, result.startPositionMs)
+        assertEquals(songs.first().videoId, resumed.mediaItems.single().mediaId)
+        assertEquals(0, resumed.startIndex)
+        assertEquals(0L, resumed.startPositionMs)
+    }
+
+    @Test
+    fun phoneRestartPreservesHiddenQueueWhileCarResumeSkipsIt() = runBlocking {
+        val previous = AppSettings.library.value.hideExplicit
+        QueueStore.init(context)
+        val hidden = songs.last().copy(isExplicit = true)
+        val saved = QueueStore.Saved(listOf(SongRef.of(hidden), SongRef.of(songs[1])), 0, 38_000L)
+        AppSettings.updateLibrary { it.copy(hideExplicit = true) }
+        QueueStore.save(saved)
+        try {
+            val service = Robolectric.buildService(PlaybackService::class.java).create()
+            try {
+                val controller = MediaSession.ControllerInfo.createTestOnlyControllerInfo("car", 0, 0, 0, 0, true, Bundle.EMPTY, true)
+                val player = service.get().onGetSession(controller)!!.player
+                assertEquals(2, player.mediaItemCount)
+                assertEquals(hidden.videoId, player.currentMediaItem?.mediaId)
+                val tile = MediaItem.Builder().setMediaId(CarLibrary.RESUME_QUEUE).build()
+                val result = car.resolve(listOf(tile), 0, 0L, currentItem = player.currentMediaItem)
+                assertEquals(songs[1].videoId, result.mediaItems.single().mediaId)
+                assertEquals(0L, result.startPositionMs)
+            } finally {
+                service.destroy()
+            }
+            val kept = requireNotNull(QueueStore.load())
+            assertEquals(saved.songs.map { it.videoId }, kept.songs.map { it.videoId })
+            assertEquals(true, kept.songs.first().explicit)
+            assertEquals(saved.index, kept.index)
+            assertEquals(saved.positionMs, kept.positionMs)
+        } finally {
+            QueueStore.clear()
+            AppSettings.updateLibrary { it.copy(hideExplicit = previous) }
+        }
+    }
+
+    @Test
+    fun savedMixIdsUseUnfilteredDailyGenreAndDiscoverRows() = runBlocking {
+        val daily = com.opentune.data.history.DailyMixes
+        val snapshots = com.opentune.data.history.MixSnapshots
+        val old = daily.latest
+        val keys = listOf(snapshots.GENRES, snapshots.DISCOVER)
+        val before = keys.associateWith { snapshots.mixes(it).value }
+        car.hideExplicit = { true }
+        try {
+            for ((index, key) in (keys + "daily").withIndex()) {
+                val hidden = songs.first().copy(videoId = "hiddenMix0$index", isExplicit = true)
+                val mix = com.opentune.data.history.DailyMixes.Mix(key, key, "", listOf(hidden))
+                if (key == "daily") daily.publish(listOf(mix)) else snapshots.save(key, listOf(mix))
+                val row = MediaItem.Builder().setMediaId("mix:$key|${hidden.videoId}").build()
+                assertTrue(runCatching { car.resolve(listOf(row), 0, 0L) }.exceptionOrNull() is UnsupportedOperationException)
+            }
+        } finally {
+            daily.publish(old)
+            before.forEach { (key, rows) -> snapshots.save(key, rows) }
         }
     }
 

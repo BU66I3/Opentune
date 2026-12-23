@@ -421,20 +421,12 @@ class CarLibrary(
 
     internal suspend fun resumeQueue(): MediaSession.MediaItemsWithStartPosition? {
         val saved = loadSavedQueue()?.takeIf { it.songs.isNotEmpty() } ?: return null
-        return restoredQueue(saved, forCar = true)
-    }
-
-    internal fun restoredQueue(saved: QueueStore.Saved, forCar: Boolean = false): MediaSession.MediaItemsWithStartPosition? {
-        val start = resumeIndex(saved) ?: return null
         val songs = saved.songs.mapIndexed { index, ref ->
             ref.toSong().copy(queueTier = saved.tiers?.getOrNull(index) ?: QueueTier.CONTEXT, queueSource = saved.source)
         }
+        val start = resumeIndex(saved) ?: return null
         val position = if (start == saved.index.coerceIn(songs.indices)) saved.positionMs.coerceAtLeast(0) else 0L
-        if (forCar) return queue(songs, start, position, explicit = true)
-        // Service startup keeps normal stream URIs and the phone's episode resume behaviour.
-        val allowed = songs.indices.filterNot { hiddenRef(saved.songs[it]) }
-        val index = allowed.indexOf(start).takeIf { it >= 0 } ?: return null
-        return MediaSession.MediaItemsWithStartPosition(allowed.map { songs[it].toMediaItem() }, index, position)
+        return queue(songs, start, position, explicit = true)
     }
 
     private fun queue(
@@ -518,6 +510,11 @@ class CarLibrary(
             LibraryStore.liked.value.any { it.videoId == id && it.explicit == true } ||
             LibraryStore.playlists.value.any { list -> list.songs.any { it.videoId == id && it.explicit == true } }
         ) return true
+        if (parent.startsWith(MIX)) {
+            return savedMixes().any { mix ->
+                MIX + Uri.encode(mix.id) == parent && mix.songs.any { it.videoId == id && it.isExplicit == true }
+            }
+        }
         if (parent.startsWith(COLLECTION)) {
             val cached = withContext(Dispatchers.IO) { LibraryCache.inspect(parent.removePrefix(COLLECTION)) }
             return cached?.songs.orEmpty().any { it.videoId == id && it.isExplicit == true } ||
@@ -611,10 +608,12 @@ class CarLibrary(
     private fun availableItem(item: ShelfItem): Boolean =
         !(hideExplicit() && item.explicit) && (item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true))
 
-    private fun mixes(): List<DailyMixes.Mix> {
-        val saved = DailyMixes.latest + MixSnapshots.mixes(MixSnapshots.GENRES).value +
+    private fun savedMixes() =
+        DailyMixes.latest + MixSnapshots.mixes(MixSnapshots.GENRES).value +
             MixSnapshots.mixes(MixSnapshots.DISCOVER).value
-        return saved.distinctBy { it.id }.mapNotNull { mix ->
+
+    private fun mixes(): List<DailyMixes.Mix> {
+        return savedMixes().distinctBy { it.id }.mapNotNull { mix ->
             val tracks = available(LibraryStore.hidden.value.songs(mix.songs))
             if (tracks.isEmpty()) null else mix.copy(songs = tracks)
         }
@@ -1075,7 +1074,7 @@ class CarLibrary(
     private suspend fun newest(carryOn: List<PodcastEpisode>, hasLocal: Boolean = false) =
         latestEpisodes.rows(hasLocal).filter { e -> playable(e.videoId) && carryOn.none { it.videoId == e.videoId } }
 
-    // A notification triggers a second read. Pass that read the live response once,
+    // Share the live response across all browsers that reload after a notification,
     // without treating an old validated-network page as playable while offline.
     private val probingShows = ConcurrentHashMap.newKeySet<String>()
     private val liveShows = ConcurrentHashMap<String, CachedRows<PodcastEpisode>>()
@@ -1100,7 +1099,7 @@ class CarLibrary(
     internal suspend fun showItems(parentId: String, requestedId: String? = null): List<MediaItem> {
         val id = parentId.removePrefix(PODCAST_SHOW)
         val local = downloadedEpisodes(downloadedFiles().filter { isPodcast(it) && showKey(it) == id })
-        val live = liveShows.remove(parentId)
+        val live = liveShows[parentId]
         val rows = if (!online() && podcasts.following().any { it.browseId == id }) {
             // A hotspot can lack validation. Only trust a live response on this connection.
             when {
