@@ -1059,8 +1059,11 @@ class PlaybackService : MediaLibraryService() {
                 delay(350)
                 val session = mediaSession ?: return@collectLatest
                 if (session.getSubscribedControllers(CarLibrary.RECENT).isEmpty()) return@collectLatest
-                val count = withContext(Dispatchers.IO) { car.changedRecentCount() } ?: return@collectLatest
-                if (mediaSession === session) session.notifyChildrenChanged(CarLibrary.RECENT, count, null)
+                car.notifyRecents { count ->
+                    if (mediaSession !== session || session.getSubscribedControllers(CarLibrary.RECENT).isEmpty()) return@notifyRecents false
+                    session.notifyChildrenChanged(CarLibrary.RECENT, count, null)
+                    true
+                }
             }
         }
         scope.launch { skipDisliked(player) }
@@ -1122,12 +1125,8 @@ class PlaybackService : MediaLibraryService() {
     private fun restoreQueue(player: ExoPlayer) {
         if (player.mediaItemCount > 0) return
         val saved = QueueStore.load() ?: return
-        val items = saved.songs.mapIndexed { i, ref ->
-            ref.toSong().copy(queueTier = saved.tiers?.getOrNull(i) ?: QueueTier.CONTEXT, queueSource = saved.source).toMediaItem()
-        }
-        // A saved queue with no songs in it has no index to start at.
-        if (items.isEmpty()) return
-        player.setMediaItems(items, saved.index.coerceIn(items.indices), saved.positionMs.coerceAtLeast(0))
+        val restored = car.restoredQueue(saved) ?: return
+        player.setMediaItems(restored.mediaItems, restored.startIndex, restored.startPositionMs)
         player.shuffleModeEnabled = saved.shuffle
         player.repeatMode = saved.repeat
     }
@@ -1683,7 +1682,7 @@ class PlaybackService : MediaLibraryService() {
             controller: MediaSession.ControllerInfo,
             mediaItems: MutableList<MediaItem>,
         ): ListenableFuture<MutableList<MediaItem>> = scope.future {
-            mediaItems.map(car::toQueueItem).toMutableList()
+            withContext(Dispatchers.IO) { mediaItems.map { car.toQueueItem(it) }.toMutableList() }
         }
 
         override fun onSetMediaItems(
@@ -1694,9 +1693,9 @@ class PlaybackService : MediaLibraryService() {
             startPositionMs: Long,
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> = scope.future {
             val player = mediaSession.player
-            val canKeepQueue = (player is FadingSessionPlayer || player is MusicAssistantPlayer) && player.mediaItemCount > 0
+            val current = if (player is FadingSessionPlayer || player is MusicAssistantPlayer) player.currentMediaItem else null
             withContext(Dispatchers.IO) {
-                car.resolve(mediaItems, startIndex, startPositionMs, currentQueueAvailable = canKeepQueue)
+                car.resolve(mediaItems, startIndex, startPositionMs, currentItem = current)
             }
         }
 

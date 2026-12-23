@@ -445,6 +445,45 @@ class CarLibraryTest {
     }
 
     @Test
+    fun missingRowsNeedAnExplicitLabelToBeRejected() = runBlocking {
+        car.hideExplicit = { true }
+        val id = songs.last().videoId
+        val row = MediaItem.Builder().setMediaId("liked|$id").build()
+        LibraryStore.setLiked(songs.last(), false)
+        assertEquals(id, car.resolve(listOf(row), 0, 0L).mediaItems.single().mediaId)
+        car.online = { false }
+        val old = MediaItem.Builder().setMediaId("collection:VLmissing|$id").build()
+        LibraryStore.createPlaylist("Explicit", songs.last().copy(isExplicit = true))
+        assertTrue(runCatching { car.resolve(listOf(old), 0, 0L) }.exceptionOrNull() is UnsupportedOperationException)
+    }
+
+    @Test
+    fun hiddenRowsStayHiddenWhenOnlyHistoryOrDiskKnowsTheLabel() = runBlocking {
+        val cache = com.opentune.data.library.LibraryCache
+        val enabled = AppSettings.library.value.cachePlaylists
+        AppSettings.updateLibrary { it.copy(cachePlaylists = true) }
+        cache.init(context)
+        History.init(context)
+        car.online = { false }
+        car.hideExplicit = { true }
+        val disk = songs[0].copy(videoId = "diskHidden1", isExplicit = true)
+        val history = songs[1].copy(videoId = "pastHidden2", isExplicit = true)
+        try {
+            cache.save(com.opentune.data.Collection("VLhidden", "List", "", null, listOf(disk)), cache.owner())
+            cache.dropMemory()
+            History.record(history, 90_000)
+            for (id in listOf(disk.videoId, history.videoId)) {
+                val row = MediaItem.Builder().setMediaId("collection:VLhidden|$id").build()
+                assertTrue(runCatching { car.toQueueItem(row) }.exceptionOrNull() is UnsupportedOperationException)
+                assertTrue(runCatching { car.resolve(listOf(row), 0, 0L) }.exceptionOrNull() is UnsupportedOperationException)
+            }
+        } finally {
+            cache.clearPlaylists()
+            AppSettings.updateLibrary { it.copy(cachePlaylists = enabled) }
+        }
+    }
+
+    @Test
     fun movedShelvesStillResolveByVideoId() = runBlocking {
         val rows = songs.map { com.opentune.data.model.HomeShelf(it.title,
             listOf(ShelfItem(it.title, it.artist, null, it.videoId, null))) }
@@ -466,6 +505,14 @@ class CarLibraryTest {
         try {
             cache.save(com.opentune.data.Collection("VLcar", "List", "", null, songs), cache.owner())
             cache.dropMemory()
+            withDownloadedFiles(listOf(songs[1].videoId)) {
+                car.online = { false }
+                val offline = car.children("collection:VLcar", null).single()
+                car.online = { true }
+                val restored = car.resolve(listOf(offline), 0, 0L)
+                assertEquals(songs.map { it.videoId }, restored.mediaItems.map { it.mediaId })
+                assertEquals(1, restored.startIndex)
+            }
             val row = car.children("collection:VLcar", null)[1]
             val resolved = kotlinx.coroutines.withTimeout(2_000) { car.resolve(listOf(row), 0, 0L) }
             assertEquals(songs.map { it.videoId }, resolved.mediaItems.map { it.mediaId })
@@ -482,9 +529,16 @@ class CarLibraryTest {
         Audiobooks.save("book:recent/1", 20_000, "Recent", "Author")
         car.children(CarLibrary.RECENT, null)
         Audiobooks.save("book:recent/1", 35_000, "Recent", "Author")
-        assertNull(car.changedRecentCount())
+        var notifications = 0
+        car.notifyRecents { notifications++; true }
+        Audiobooks.save("book:recent/1", 45_000, "Recent", "Author")
+        car.notifyRecents { notifications++; true }
+        assertEquals(1, notifications)
         Audiobooks.save("book:other/1", 25_000, "Other", "Author")
-        assertTrue(car.changedRecentCount() != null)
+        car.notifyRecents { false }
+        car.children(CarLibrary.RECENT, null)
+        car.notifyRecents { notifications++; true }
+        assertEquals(2, notifications)
     }
 
     @Test
@@ -505,6 +559,40 @@ class CarLibraryTest {
     }
 
     @Test
+    fun unvalidatedShowReturnsDownloadsThenPublishesLiveRows() = runBlocking {
+        val fake = FakePodcasts()
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob())
+        val changed = kotlinx.coroutines.CompletableDeferred<String>()
+        val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val browser = CarLibrary(context, background = scope, onRowsChanged = { key, _ -> changed.complete(key) })
+        browser.online = { false }
+        browser.podcasts = object : PodcastSource by fake {
+            override suspend fun episodesOf(browseId: String): List<PodcastEpisode> {
+                release.await()
+                return fake.episodesOf(browseId)
+            }
+        }
+        val parent = CarLibrary.PODCAST_SHOW + "MPSPshow"
+        Podcasts.starting(fake.started)
+        try {
+            withDownloadedFiles(listOf(fake.started.videoId)) {
+                assertTrue(browser.showItems(parent).single().mediaId.endsWith(fake.started.videoId))
+                release.complete(Unit)
+                kotlinx.coroutines.withTimeout(5000) {
+                    while (!changed.isCompleted) {
+                        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+                        kotlinx.coroutines.delay(10)
+                    }
+                }
+                assertEquals(parent, changed.await())
+                assertEquals(2, browser.showItems(parent).size)
+            }
+        } finally {
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test
     fun filteredResumeStartsNextTrackAtZeroAndSkipsEmptyQueues() = runBlocking {
         val refs = songs.map(SongRef::of).mapIndexed { i, ref -> ref.copy(explicit = i == 1) }
         val browser = CarLibrary(context) { QueueStore.Saved(refs, 1, 35_000L) }
@@ -518,6 +606,23 @@ class CarLibraryTest {
         val empty = CarLibrary(context) { QueueStore.Saved(listOf(refs[1]), 0, 35_000L) }
         empty.hideExplicit = { true }
         assertNull(empty.resumeQueue())
+    }
+
+    @Test
+    fun resumeRejectsHiddenLiveSongAndWrapsAtEnd() = runBlocking {
+        val hidden = songs.last().copy(isExplicit = true)
+        val saved = QueueStore.Saved(listOf(SongRef.of(songs.first()), SongRef.of(hidden)), 1, 48_000L)
+        val browser = CarLibrary(context) { saved }
+        browser.hideExplicit = { true }
+        browser.online = { true }
+        val tile = browser.homeResumeItems().first()
+        assertEquals("First", tile.mediaMetadata.subtitle)
+        val resumed = browser.resolve(listOf(tile), 0, 0L, currentItem = hidden.toMediaItem())
+        for (result in listOf(resumed, requireNotNull(browser.restoredQueue(saved)))) {
+            assertEquals(songs.first().videoId, result.mediaItems.single().mediaId)
+            assertEquals(0, result.startIndex)
+            assertEquals(0L, result.startPositionMs)
+        }
     }
 
     @Test
@@ -795,7 +900,7 @@ class CarLibraryTest {
             assertEquals(live.map { it.mediaId }, queueBefore.map { it.mediaId })
             val tile = MediaItem.Builder().setMediaId(CarLibrary.RESUME_QUEUE).build()
             val resolved = CarLibrary(context) { error("The saved queue must not be read") }
-                .resolve(listOf(tile), 0, 0L, currentQueueAvailable = player.mediaItemCount > 0)
+                .resolve(listOf(tile), 0, 0L, currentItem = player.currentMediaItem)
             player.setMediaItems(resolved.mediaItems, resolved.startIndex, resolved.startPositionMs)
             assertEquals(queueBefore, (0 until player.mediaItemCount).map(player::getMediaItemAt))
             assertEquals(1, player.currentMediaItemIndex)

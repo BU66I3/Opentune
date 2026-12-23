@@ -270,7 +270,7 @@ class CarLibrary(
             parentId == PODCAST_NEW -> episodes(PODCAST_NEW, newest(emptyList()), NEW_TITLE)
             parentId.startsWith(PODCAST_SHOW) -> showItems(parentId, requestedId)
             parentId == HOME -> homeItems(requestedId)
-            parentId == RECENT -> recentItems().also(lastRecents::set)
+            parentId == RECENT -> recentItems()
             parentId == LIBRARY -> libraryItems(limit)
             parentId == PLAYLISTS -> playlists()
             parentId == ALBUMS -> savedLists(BrowseType.ALBUM)
@@ -322,12 +322,12 @@ class CarLibrary(
         items: List<MediaItem>,
         startIndex: Int,
         startPositionMs: Long,
-        currentQueueAvailable: Boolean = false,
+        currentItem: MediaItem? = null,
     ): MediaSession.MediaItemsWithStartPosition {
         val single = items.singleOrNull()
         if (single != null) {
             if (single.mediaId == RESUME_QUEUE) {
-                if (currentQueueAvailable) {
+                if (currentItem != null && !(hideExplicit() && currentItem.toSong().isExplicit == true)) {
                     val keepQueue = MediaItem.Builder().setMediaId(RESUME_QUEUE).setUri(Uri.EMPTY).setTag(KeepCurrentQueue).build()
                     return MediaSession.MediaItemsWithStartPosition(listOf(keepQueue), 0, C.TIME_UNSET)
                 }
@@ -361,16 +361,12 @@ class CarLibrary(
             }
             // Rebuild downloaded rows from storage even if the car opened this page earlier.
             // A finished download can have been removed since the row was displayed.
-            var reloaded = false
             val songs = parent?.let {
                 val retry = online() && it in fallbackPages
                 val missing = listed[it]?.none { song -> song.videoId == videoId } != false
                 if (download || retry || missing) {
                     val target = shelfOwner(it)
-                    reloaded = loadOr(false) {
-                        children(target, null, requestedId = videoId)
-                        true
-                    }
+                    loadOr(emptyList()) { children(target, null, requestedId = videoId) }
                 }
                 val owner = shelfOwner(it)
                 val direct = listed[it]
@@ -396,13 +392,9 @@ class CarLibrary(
                     return queue(items, start, position, explicit = startPositionMs > 0, download = download)
                 }
                 if (download) throw UnsupportedOperationException("This download is no longer on the phone")
-                // Never rebuild a filtered row as an unlabelled song from the raw ID.
-                if (hideExplicit() && reloaded && (songs != null || shelfOwner(parent) != parent)) {
-                    throw UnsupportedOperationException("This item is unavailable with content filtering enabled")
-                }
             }
         }
-        return MediaSession.MediaItemsWithStartPosition(items.map(::toQueueItem), startIndex, startPositionMs)
+        return MediaSession.MediaItemsWithStartPosition(items.map { toQueueItem(it) }, startIndex, startPositionMs)
     }
 
     /**
@@ -424,16 +416,25 @@ class CarLibrary(
         if (saved.songs.isEmpty()) return null
         val start = saved.index.coerceIn(saved.songs.indices)
         return (start..saved.songs.lastIndex).firstOrNull { !hiddenRef(saved.songs[it]) }
+            ?: (0 until start).firstOrNull { !hiddenRef(saved.songs[it]) }
     }
 
     internal suspend fun resumeQueue(): MediaSession.MediaItemsWithStartPosition? {
         val saved = loadSavedQueue()?.takeIf { it.songs.isNotEmpty() } ?: return null
+        return restoredQueue(saved, forCar = true)
+    }
+
+    internal fun restoredQueue(saved: QueueStore.Saved, forCar: Boolean = false): MediaSession.MediaItemsWithStartPosition? {
+        val start = resumeIndex(saved) ?: return null
         val songs = saved.songs.mapIndexed { index, ref ->
             ref.toSong().copy(queueTier = saved.tiers?.getOrNull(index) ?: QueueTier.CONTEXT, queueSource = saved.source)
         }
-        val start = resumeIndex(saved) ?: return null
         val position = if (start == saved.index.coerceIn(songs.indices)) saved.positionMs.coerceAtLeast(0) else 0L
-        return queue(songs, start, position, explicit = true)
+        if (forCar) return queue(songs, start, position, explicit = true)
+        // Service startup keeps normal stream URIs and the phone's episode resume behaviour.
+        val allowed = songs.indices.filterNot { hiddenRef(saved.songs[it]) }
+        val index = allowed.indexOf(start).takeIf { it >= 0 } ?: return null
+        return MediaSession.MediaItemsWithStartPosition(allowed.map { songs[it].toMediaItem() }, index, position)
     }
 
     private fun queue(
@@ -512,6 +513,30 @@ class CarLibrary(
         else -> parent
     }
 
+    private suspend fun knownExplicit(parent: String, id: String): Boolean {
+        if (History.records.value.any { it.videoId == id && it.explicit == true } ||
+            LibraryStore.liked.value.any { it.videoId == id && it.explicit == true } ||
+            LibraryStore.playlists.value.any { list -> list.songs.any { it.videoId == id && it.explicit == true } }
+        ) return true
+        if (parent.startsWith(COLLECTION)) {
+            val cached = withContext(Dispatchers.IO) { LibraryCache.inspect(parent.removePrefix(COLLECTION)) }
+            return cached?.songs.orEmpty().any { it.videoId == id && it.isExplicit == true } ||
+                collectionPages[parent]?.previous().orEmpty().any { it.videoId == id && it.isExplicit == true }
+        }
+        if (parent.startsWith(ARTIST)) {
+            return artistPages[parent]?.previous().orEmpty().any { page ->
+                page.songs.any { it.videoId == id && it.isExplicit == true }
+            }
+        }
+        val owner = shelfOwner(parent)
+        val shelves = when (owner) {
+            HOME -> home.previous() + MusicRepository.homeSeedSnapshot.value.orEmpty() + MusicRepository.homeMore.value
+            RELEASES -> releases.previous()
+            else -> moodPages[owner]?.previous().orEmpty()
+        }
+        return shelves.any { shelf -> shelf.items.any { it.videoId == id && it.explicit } }
+    }
+
     private fun recentSong(id: String): Song? {
         Podcasts.progress.value[id]?.episode?.let { return it.toSong() }
         val history = History.records.value.firstOrNull { it.videoId == id }?.toSong()
@@ -520,12 +545,17 @@ class CarLibrary(
         return (history ?: bookSong(book)).copy(videoId = id, albumName = book.title, artist = book.author)
     }
 
-    fun toQueueItem(item: MediaItem): MediaItem {
+    suspend fun toQueueItem(item: MediaItem): MediaItem {
         val (parent, videoId) = split(item.mediaId) ?: (null to item.mediaId)
         val downloaded = parent != null && (parent == DOWNLOADS || isDownloadNode(parent))
         val local = if (downloaded || !online()) Downloads.fileFor(videoId) else null
         if (downloaded && local == null) throw UnsupportedOperationException("This download is no longer on the phone")
         if (parent == null) return item.buildUpon().setUri(local?.let(Uri::fromFile) ?: trackUri(videoId)).build()
+        // Both adding and playing a saved ID can reach this path. A missing row
+        // is not evidence of an explicit label, even after a successful reload.
+        if (hideExplicit() && (item.toSong().isExplicit == true || knownExplicit(parent, videoId))) {
+            throw UnsupportedOperationException("Explicit item hidden")
+        }
         val known = listed[parent]?.firstOrNull { it.videoId == videoId }
             ?: Downloads.entries.value[videoId]?.song?.toSong()
             ?: if (parent == RECENT || parent.startsWith(HOME_SHELF)) recentSong(videoId) else null
@@ -661,11 +691,12 @@ class CarLibrary(
         }
     }
 
-    private val lastRecents = java.util.concurrent.atomic.AtomicReference<List<MediaItem>>()
+    // Updated on the main thread only after the active session was notified.
+    private var lastRecents: List<MediaItem>? = null
 
-    internal fun changedRecentCount(): Int? {
-        val rows = recentItems()
-        return rows.size.takeIf { lastRecents.getAndSet(rows) != rows }
+    internal suspend fun notifyRecents(notify: (Int) -> Boolean) {
+        val rows = withContext(Dispatchers.IO) { recentItems() }
+        if (rows != lastRecents && notify(rows.size)) lastRecents = rows
     }
 
     private fun recentItems(): List<MediaItem> {
@@ -806,8 +837,11 @@ class CarLibrary(
     private suspend fun collectionItems(parent: String, requestedId: String? = null): List<MediaItem> {
         val id = parent.removePrefix(COLLECTION)
         val cached = withContext(Dispatchers.IO) { LibraryCache.inspect(id) }
-        val local = available(cached?.songs.orEmpty()).ifEmpty { downloadedSongs(DownloadedLists.get(id)) }
-        val complete = cached != null && local.isNotEmpty() && (requestedId == null || local.any { it.videoId == requestedId })
+        val allowed = filtered(cached?.songs.orEmpty())
+        val playableRows = allowed.filter { playable(it.videoId) }
+        val local = playableRows.ifEmpty { downloadedSongs(DownloadedLists.get(id)) }
+        val complete = playableRows.isNotEmpty() && playableRows.size == allowed.size &&
+            (requestedId == null || playableRows.any { it.videoId == requestedId })
         val tracks = pageRows(parent, collectionPages, complete || canList(local, requestedId) { it.videoId }, complete) {
             MusicRepository.collection(id).songs
         }.ifEmpty { local }
@@ -1041,13 +1075,39 @@ class CarLibrary(
     private suspend fun newest(carryOn: List<PodcastEpisode>, hasLocal: Boolean = false) =
         latestEpisodes.rows(hasLocal).filter { e -> playable(e.videoId) && carryOn.none { it.videoId == e.videoId } }
 
+    // A notification triggers a second read. Pass that read the live response once,
+    // without treating an old validated-network page as playable while offline.
+    private val probingShows = ConcurrentHashMap.newKeySet<String>()
+    private val liveShows = ConcurrentHashMap<String, CachedRows<PodcastEpisode>>()
+
+    private fun probeShow(parent: String, id: String, local: List<PodcastEpisode>) {
+        val scope = background ?: return
+        if (!probingShows.add(parent)) return
+        val owner = LibraryCache.owner()
+        scope.launch(Dispatchers.IO) {
+            val fresh = loadOr(emptyList()) { podcasts.episodesOf(id) }
+            if (fresh.isEmpty() || fresh == local) return@launch
+            withContext(Dispatchers.Main) {
+                if (online() || owner != LibraryCache.owner()) return@withContext
+                if (liveShows.size >= MAX_SHELVES) liveShows.clear()
+                liveShows[parent] = CachedRows(owner, elapsedMs(), fresh)
+                onRowsChanged(parent, minOf(fresh.size, MAX_SONGS))
+            }
+        }.invokeOnCompletion { probingShows.remove(parent) }
+    }
+
     /** A show: its episodes, newest first. */
     internal suspend fun showItems(parentId: String, requestedId: String? = null): List<MediaItem> {
         val id = parentId.removePrefix(PODCAST_SHOW)
         val local = downloadedEpisodes(downloadedFiles().filter { isPodcast(it) && showKey(it) == id })
+        val live = liveShows.remove(parentId)
         val rows = if (!online() && podcasts.following().any { it.browseId == id }) {
             // A hotspot can lack validation. Only trust a live response on this connection.
-            if (local.isNotEmpty()) local else podcasts.episodesOf(id)
+            when {
+                live != null && live.owner == LibraryCache.owner() && elapsedMs() - live.time < 15_000L -> live.rows
+                local.isEmpty() -> podcasts.episodesOf(id)
+                else -> local.also { probeShow(parentId, id, local) }
+            }
         } else pageRows(parentId, showPages, canList(local, requestedId) { it.videoId }) {
             podcasts.episodesOf(id)
         }.ifEmpty { local }
