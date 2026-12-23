@@ -2,7 +2,12 @@ package com.opentune.data.connect
 
 import android.content.Context
 import com.opentune.data.SecretSealer
+import com.opentune.data.together.CleanupReplies
 import com.opentune.data.together.Refusal
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.opentune.data.together.RelayReceipt
 import com.opentune.data.podcasts.PodcastBackup
 import com.opentune.data.together.NostrEvent
@@ -184,6 +189,54 @@ class PodcastCleanupTest {
             assertEquals(setOf(5), parts.knownIndices())
         } finally {
             sync.stop()
+        }
+    }
+
+    @Test fun loginResendsOnlyTheOriginalReplacementAndWaitsForItsOwnReceipt() {
+        val relay = CleanupReplies("wss://example.org")
+        val sent = mutableListOf<String>()
+        fun answer(id: String, refusal: Refusal?) =
+            relay.answer(id, refusal, "replacement") { sent.add(it) }
+        assertEquals(Refusal.Other, answer("part", Refusal.AuthRequired)?.refusal)
+        relay.challenge = "test-challenge"
+        assertEquals(null, answer("part", Refusal.AuthRequired))
+        val auth = Json.parseToJsonElement(sent.single()).jsonArray
+        assertEquals("AUTH", auth[0].jsonPrimitive.content)
+        assertTrue(auth[1].jsonObject.getValue("tags").toString().contains("test-challenge"))
+        assertEquals(null, answer(auth[1].jsonObject.getValue("id").jsonPrimitive.content, null))
+        assertEquals("replacement", sent.last())
+        assertEquals(RelayReceipt("wss://example.org", "part"), answer("part", null))
+        assertEquals(Refusal.AuthRequired, answer("next", Refusal.AuthRequired)?.refusal)
+        assertEquals(2, sent.size)
+    }
+
+    @Test fun silentOfflineAndTemporaryFailuresPersistGrowingDelays() = runBlocking {
+        for (kind in listOf("silent", "offline", "temporary")) {
+            var now = 1000L
+            fun restored() = PodcastCleanup(prefs, kind, "phone", listOf("a")) { now }
+            val mail = PodcastMail(ConnectGroup.generate().secret)
+            var attempts = 0
+            val relay = object : RoomTransport {
+                override val connected = MutableStateFlow(if (kind == "offline") 0 else 1)
+                override val events = MutableSharedFlow<NostrEvent>()
+                override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 4)
+                override fun reachable() = listOf("a")
+                override fun start() {}
+                override fun close() {}
+                override fun publish(event: NostrEvent): Boolean {
+                    attempts++
+                    if (kind == "temporary") receipts.tryEmit(RelayReceipt("a", event.id, Refusal.RateLimited))
+                    return true
+                }
+            }
+            restored().remember("a", 0, 100)
+            repeat(2) { pass ->
+                restored().clear(mail, relay, 50)
+                assertEquals(now + (pass + 1) * 60_000L, restored().nextAttempt())
+                restored().clear(mail, relay, 50)
+                assertEquals(if (kind == "offline") 0 else pass + 1, attempts)
+                now = restored().nextAttempt()!!
+            }
         }
     }
 }

@@ -28,6 +28,7 @@ internal class PodcastCleanup(
     groupTag: String,
     private val device: String,
     private val relays: List<String>,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val prefix = "podcast_parts_${groupTag}_${device}_"
     var lastDate: Long
@@ -60,41 +61,59 @@ internal class PodcastCleanup(
         }
     }
 
-    fun due(now: Long = System.currentTimeMillis()) = relays.filter {
+    fun due(now: Long = clock()) = relays.filter {
         indices(it).isNotEmpty() && prefs.getLong(prefix + "retry_" + it, 0) <= now
+    }
+
+    fun nextAttempt() = relays.filter { indices(it).isNotEmpty() }
+        .minOfOrNull { prefs.getLong(prefix + "retry_" + it, 0L) }
+
+    private fun defer(url: String, permanent: Boolean) {
+        val previous = prefs.getLong(prefix + "wait_" + url, 30_000L)
+        val wait = if (permanent) 86_400_000L else minOf(previous * 2, 3_600_000L)
+        prefs.edit {
+            putLong(prefix + "wait_" + url, wait)
+            putLong(prefix + "retry_" + url, clock() + wait)
+        }
     }
 
     suspend fun clear(mail: PodcastMail, transport: RoomTransport, retryMs: Long = 30_000L) = coroutineScope {
         if (transport.receipts == null) return@coroutineScope
         for (url in due()) launch {
-            while (indices(url).isNotEmpty()) {
-                transport.connected.first { it > 0 }
-                if (url !in transport.reachable()) {
-                    delay(retryMs)
-                    continue
+            // One bounded attempt per relay. Cancellation by the user leaves the work pending.
+            val completed = withTimeoutOrNull(90_000L) {
+                val ready = withTimeoutOrNull(retryMs) {
+                    transport.connected.first { it > 0 }
+                    while (url !in transport.reachable()) delay(minOf(250L, retryMs))
+                    true
                 }
+                if (ready == null) return@withTimeoutOrNull false
                 val date = PodcastSync.nextDate(lastDate)
                 PodcastSync.lastCreated.accumulateAndGet(date) { a, b -> maxOf(a, b) }
                 for (part in indices(url)) {
                     currentCoroutineContext().ensureActive()
                     val event = mail.event(PodcastPart(device, part.toInt(), PodcastBackup()), date)
-                    val receipt = transport.sendPodcastPart(event, url, retryMs) ?: break
+                    val receipt = transport.sendPodcastPart(event, url, retryMs) ?: return@withTimeoutOrNull false
                     when (receipt.refusal) {
                         null -> synchronized(prefs) {
-                            prefs.edit { putStringSet(prefix + url, indices(url) - part) }
+                            prefs.edit {
+                                putStringSet(prefix + url, indices(url) - part)
+                                remove(prefix + "wait_" + url)
+                                remove(prefix + "retry_" + url)
+                            }
                             if (date > lastDate) lastDate = date
                         }
                         Refusal.Unwelcome, Refusal.Banned, Refusal.Invalid, Refusal.AuthRequired -> {
-                            // Persist across restarts. A refusal is not confirmation of deletion.
-                            prefs.edit { putLong(prefix + "retry_" + url, System.currentTimeMillis() + 86_400_000L) }
-                            return@launch
+                            defer(url, permanent = true)
+                            return@withTimeoutOrNull true
                         }
-                        else -> break
+                        else -> return@withTimeoutOrNull false
                     }
-                    delay(250)
+                    if (indices(url).isNotEmpty()) delay(250)
                 }
-                if (indices(url).isNotEmpty()) delay(retryMs)
+                true
             }
+            if (completed != true && indices(url).isNotEmpty()) defer(url, permanent = false)
         }
     }
 }
@@ -170,14 +189,17 @@ internal class PodcastCleanupQueue(
                 val pool = open(due)
                 try {
                     pool.start()
-                    withTimeoutOrNull(90_000L) { cleanup.clear(PodcastMail(group.secret), pool) }
+                    cleanup.clear(PodcastMail(group.secret), pool)
                 } finally {
                     pool.close()
                 }
                 currentCoroutineContext().ensureActive()
                 if (!cleanup.pending()) forget(tag)
             }
-            if (pending().isNotEmpty()) delay(60_000L)
+            val next = pending().minOfOrNull { parts(it).nextAttempt() ?: 0L } ?: return
+            // Retry a locked Keystore separately from relay scheduling.
+            val wait = (next - System.currentTimeMillis()).takeIf { it > 0L } ?: 60_000L
+            delay(if (held.isEmpty()) wait else minOf(wait, 60_000L))
         }
     }
 }

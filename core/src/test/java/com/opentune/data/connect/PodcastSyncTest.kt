@@ -455,4 +455,56 @@ class PodcastSyncTest {
             sync.stop()
         }
     }
+
+    @Test fun unansweredAndInvalidPartsBackOffWithoutBlockingLaterParts() = runBlocking {
+        var clock = 0L
+        val revision = MutableStateFlow(0L)
+        val sent = Channel<Pair<String, Int>>(Channel.UNLIMITED)
+        val pool = object : RoomTransport {
+            override val connected = MutableStateFlow(2)
+            override val events = MutableSharedFlow<NostrEvent>()
+            override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 8)
+            override fun reachable() = listOf("silent", "invalid")
+            override fun start() {}
+            override fun close() {}
+            override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
+            override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+                val url = relays.single()
+                val index = checkNotNull(mail.open(event)).index
+                sent.trySend(url to index)
+                if (index != 0 || url != "silent") {
+                    receipts.tryEmit(RelayReceipt(url, event.id, if (index == 0) Refusal.Invalid else null))
+                }
+                return true
+            }
+        }
+        val passes = Channel<Long>(Channel.UNLIMITED)
+        val sync = PodcastSync(mail, "phone", pool, revision, {
+            passes.trySend(clock)
+            followed.copy(progress = listOf(played))
+        }, {}, interval = 5, pace = 0, elapsedMs = { clock }, receiptTimeoutMs = 30)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                fun both(index: Int) = setOf("invalid" to index, "silent" to index)
+                assertEquals(both(0), List(2) { sent.receive() }.toSet())
+                assertEquals(both(1), List(2) { sent.receive() }.toSet())
+                for (due in listOf(30_000L, 90_000L)) {
+                    // A fresh pass on the old clock proves both replies/timeouts have settled.
+                    while (passes.tryReceive().isSuccess) Unit
+                    revision.value++
+                    assertEquals(clock, passes.receive())
+                    clock = due - 1
+                    revision.value++
+                    assertEquals(clock, passes.receive())
+                    assertTrue(sent.tryReceive().isFailure)
+                    clock = due
+                    revision.value++
+                    assertEquals(both(0), List(2) { sent.receive() }.toSet())
+                }
+            }
+        } finally {
+            sync.stop()
+        }
+    }
 }

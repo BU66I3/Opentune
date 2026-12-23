@@ -3,6 +3,7 @@ package com.opentune.data.connect
 import com.opentune.data.podcasts.PodcastBackup
 import com.opentune.data.podcasts.Podcasts
 import com.opentune.data.together.RoomTransport
+import com.opentune.data.together.Refusal
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ internal class PodcastSync(
     /** Positions saved as an episode plays (see [Podcasts.playingChanges]). */
     private val playing: StateFlow<Long> = Podcasts.playingChanges,
     private val cleanup: PodcastCleanup? = null,
+    private val receiptTimeoutMs: Long = 10_000L,
 ) {
     private val jobs = mutableListOf<Job>()
     /**
@@ -123,6 +125,9 @@ internal class PodcastSync(
         }
     }
 
+    private data class Retry(val data: PodcastBackup, val after: Long, val waitMs: Long)
+    private val retries = mutableMapOf<Pair<String, Int>, Retry>()
+
     private suspend fun share() {
         // Keep a separate cursor per relay. A temporary refusal leaves its accepted parts intact.
         val sent = mutableMapOf<String, MutableMap<Int, PodcastBackup>>()
@@ -158,33 +163,49 @@ internal class PodcastSync(
             val parts = current + known.filter { it >= current.size }.sorted().map { PodcastPart(myId, it, PodcastBackup()) }
             val targets = if (local) listOf("") else reachable
             val paused = mutableSetOf<String>()
+            // A changed part (especially an empty replacement) can go immediately.
+            val payloads = parts.associate { it.index to it.data }
+            retries.entries.removeAll { (key, retry) -> payloads[key.second] != retry.data }
             val created = nextDate(cleanup?.lastDate ?: 0L)
             for (part in parts) {
-                val missing = targets.filter { it !in paused && sent[it]?.get(part.index) != part.data }
+                val missing = targets.filter {
+                    it !in paused && sent[it]?.get(part.index) != part.data &&
+                        (retries[it to part.index]?.after ?: Long.MIN_VALUE) <= elapsedMs()
+                }
                 if (missing.isEmpty()) continue
                 val event = mail.event(part, created)
                 val results = coroutineScope {
                     missing.map { url ->
                         async {
                             currentCoroutineContext().ensureActive()
-                            val ok = if (local) transport.publish(event) else {
-                                val receipt = transport.sendPodcastPart(event, url, 10_000L, this@PodcastSync) {
+                            val refusal = if (local) {
+                                if (transport.publish(event)) null else Refusal.Other
+                            } else {
+                                val receipt = transport.sendPodcastPart(event, url, receiptTimeoutMs, this@PodcastSync) {
                                     if (part.data != PodcastBackup()) {
                                         cleanup?.remember(url, part.index, created)
                                         published.update { it + part.index }
                                     }
                                 }
-                                receipt != null && receipt.refusal == null
+                                if (receipt == null) Refusal.Other else receipt.refusal
                             }
-                            url to ok
+                            url to refusal
                         }
                     }.awaitAll()
                 }
-                for ((url, ok) in results) {
-                    if (!ok) {
-                        paused.add(url)
+                for ((url, refusal) in results) {
+                    val key = url to part.index
+                    if (refusal != null) {
+                        if (local || refusal == Refusal.RateLimited) {
+                            // RelayHealth controls the connection-wide rate limit.
+                            paused.add(url)
+                        } else {
+                            val wait = minOf(3_600_000L, (retries[key]?.waitMs ?: 15_000L) * 2)
+                            retries[key] = Retry(part.data, elapsedMs() + wait, wait)
+                        }
                         continue
                     }
+                    retries.remove(key)
                     lastCreated.accumulateAndGet(created) { a, b -> maxOf(a, b) }
                     sent.getOrPut(url) { mutableMapOf() }[part.index] = part.data
                     if (part.data != PodcastBackup()) published.update { it + part.index }
@@ -197,7 +218,8 @@ internal class PodcastSync(
             // As this pass left it: what it sent itself isn't news.
             val sentOut = published.value
             // A connected relay can leave its refusal cooldown without reconnecting.
-            val wait = refreshAt - elapsedMs()
+            val nextRetry = retries.filterKeys { it.first in targets }.values.minOfOrNull { it.after }
+            val wait = minOf(refreshAt, nextRetry ?: Long.MAX_VALUE) - elapsedMs()
             val cooling = !local && reachable.size < joins.count
             withTimeoutOrNull(if (cooling) minOf(wait, playingInterval) else wait) {
                 // A change here, a part of ours replayed since, or another relay connected.

@@ -195,6 +195,8 @@ class RelayPool(
             var opened = false
             val done = kotlinx.coroutines.CompletableDeferred<Unit>()
             val ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
+                private val cleanup = if (filters.isEmpty()) CleanupReplies(url) else null
+
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     synchronized(open) { open += url; through -= url; heard[url] = System.currentTimeMillis(); _connected.value = open.size; counted() }
                     backoff = 2_000L
@@ -205,7 +207,7 @@ class RelayPool(
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     synchronized(open) { heard[url] = System.currentTimeMillis() }
-                    handle(url, text)
+                    handle(url, text, cleanup, webSocket)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { done.complete(Unit) }
@@ -228,7 +230,7 @@ class RelayPool(
         }
     }
 
-    private fun handle(url: String, text: String) {
+    private fun handle(url: String, text: String, cleanup: CleanupReplies?, socket: WebSocket) {
         val msg = runCatching { json.parseToJsonElement(text) as? JsonArray }.getOrNull() ?: return
         when ((msg.getOrNull(0) as? JsonPrimitive)?.contentOrNull) {
             "EVENT" -> {
@@ -243,23 +245,30 @@ class RelayPool(
             "OK" -> {
                 val id = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val reason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull.orEmpty()
-                when ((msg.getOrNull(2) as? JsonPrimitive)?.content) {
-                    "true" -> {
-                        if (filters.isNotEmpty()) RelayHealth.accepted(url)
+                val accepted = (msg.getOrNull(2) as? JsonPrimitive)?.content?.toBooleanStrictOrNull() ?: return
+                if (cleanup != null) {
+                    cleanup.answer(id, if (accepted) null else Refusal.of(reason),
+                        synchronized(recent) { recent[id] }, socket::send)?.let { replies.tryEmit(it) }
+                    return
+                }
+                when (accepted) {
+                    true -> {
+                        RelayHealth.accepted(url)
                         replies.tryEmit(RelayReceipt(url, id))
                         // How long the relay took to take it: its speed, measured on every event sent, as
                         // most no longer come back here (they go to the other devices' inboxes).
                         synchronized(recent) { answering[id]?.remove(url) }?.let { RelayHealth.passedOn(url, System.currentTimeMillis() - it) }
                     }
-                    "false" -> {
+                    false -> {
                         val why = Refusal.of(reason)
-                        // Refusing a cleanup event must not disconnect the normal Connect session.
-                        if (filters.isNotEmpty()) refused(url, reason, resend = synchronized(recent) { recent[id] })
+                        refused(url, reason, resend = synchronized(recent) { recent[id] })
                         replies.tryEmit(RelayReceipt(url, id, why))
                     }
                 }
             }
-            "AUTH" -> (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.let { synchronized(open) { challenges[url] = it } }
+            "AUTH" -> (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.let {
+                if (cleanup != null) cleanup.challenge = it else synchronized(open) { challenges[url] = it }
+            }
             // The subscription itself turned away: what's said is read the same way.
             "CLOSED" -> {
                 if (filters.isEmpty()) return
@@ -410,7 +419,7 @@ class RelayPool(
         private const val TAG = "RelayPool"
         private const val PING_S = 8L
         private const val SUB = "room"
-        private const val AUTH_KIND = 22242
+        internal const val AUTH_KIND = 22242
         /** Failed connections in a row after which a relay counts as down, and its pause then. */
         private const val DOWN_AFTER = 6
         private const val DOWN_MS = 15 * 60_000L
@@ -418,6 +427,37 @@ class RelayPool(
         private const val RESUBSCRIBE_MS = 30_000L
         /** How long a relay has to pass one of this device's events back before it counts as missed. */
         private const val ECHO_WAIT_MS = 8_000L
+    }
+}
+
+/** One cleanup socket, one outstanding replacement. Never subscribe or change shared relay health. */
+internal class CleanupReplies(private val url: String) {
+    var challenge: String? = null
+    private var loginId: String? = null
+    private var pending: Pair<String, String>? = null
+    private var loggedIn = false
+
+    fun answer(id: String, refusal: Refusal?, frame: String?, send: (String) -> Boolean): RelayReceipt? {
+        if (id == loginId) {
+            val (original, retry) = pending ?: return null
+            pending = null
+            loggedIn = refusal == null
+            if (loggedIn && send(retry)) return null
+            return RelayReceipt(url, original, if (loggedIn) Refusal.Other else Refusal.AuthRequired)
+        }
+        if (refusal != Refusal.AuthRequired || loggedIn) return RelayReceipt(url, id, refusal)
+        // A missing challenge or unsent frame is transient. Only a rejected login (or a
+        // rejection after it) merits the long cooldown.
+        val token = challenge
+        if (token == null || frame == null || loginId != null) return RelayReceipt(url, id, Refusal.Other)
+        val auth = NostrEvent.signed(Schnorr.newPrivateKey(), RelayPool.AUTH_KIND,
+            listOf(listOf("relay", url), listOf("challenge", token)), "")
+        loginId = auth.id
+        pending = id to frame
+        val request = buildJsonArray { add(JsonPrimitive("AUTH")); add(auth.toJson()) }.toString()
+        if (send(request)) return null
+        pending = null
+        return RelayReceipt(url, id, Refusal.Other)
     }
 }
 
