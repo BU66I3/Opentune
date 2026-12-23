@@ -359,6 +359,12 @@ class QueueTapTest {
         assertEquals(listOf("a", "tg:private", "subsonic:missing", "d"), phone.names())
         assertEquals(3, phone.currentMediaItemIndex)
         assertEquals(USER, phone.getMediaItemAt(1).queueTier)
+        // Once played on the phone it is again subject to the normal repeat-all cleanup.
+        phone.seekToDefaultPosition(1)
+        ShadowLooper.idleMainLooper()
+        phone.seekToDefaultPosition(3)
+        waitUntil { phone.mediaItemCount == 3 }
+        assertEquals(listOf("a", "subsonic:missing", "d"), phone.names())
     }
 
     @Test fun refusedBatchStaysOnThePhone() = casting(

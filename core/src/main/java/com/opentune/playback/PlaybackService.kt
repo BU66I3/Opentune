@@ -150,6 +150,8 @@ class PlaybackService : MediaLibraryService() {
     private var localPlayer: ExoPlayer? = null
     /** The session's player while a Music Assistant speaker has the queue. */
     private var maPlayer: MusicAssistantPlayer? = null
+    // Repeat-all normally discards hand-queued rows behind the cursor. These never played.
+    private val skippedOnSpeaker = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<MediaItem, Boolean>())
     /** What the session had before the speaker took the queue (the phone's player, as the session wraps it), to give back. */
     private var phoneShown: Player? = null
     /** Ends the cast if the Music Assistant speaker goes away, or can't be used any more. */
@@ -1104,7 +1106,9 @@ class PlaybackService : MediaLibraryService() {
         val player = mediaSession?.player ?: return
         if (player.repeatMode != Player.REPEAT_MODE_ALL || player.shuffleModeEnabled) return
         val tiers = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).queueTier }
-        QueueTimeline.playedUser(tiers, player.currentMediaItemIndex).asReversed().forEach(player::removeMediaItem)
+        QueueTimeline.playedUser(tiers, player.currentMediaItemIndex).asReversed().forEach { index ->
+            if (player.getMediaItemAt(index) !in skippedOnSpeaker) player.removeMediaItem(index)
+        }
     }
 
     /**
@@ -1783,6 +1787,11 @@ class PlaybackService : MediaLibraryService() {
             if (here != null) local.seekTo(here, position)
             else local.setMediaItems(songs.filter { it.localConfiguration != null }, songs.take(at).count { it.localConfiguration != null }, position)
         }
+        skippedOnSpeaker.clear()
+        returned?.skipped?.forEach { index ->
+            val item = local.getMediaItemAt(index)
+            if (item.queueTier == QueueTier.USER) skippedOnSpeaker.add(item)
+        }
         if (local.playbackState == Player.STATE_IDLE) local.prepare()
         if (resume && playing) local.play()
     }
@@ -1883,6 +1892,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            if (mediaItem == null) skippedOnSpeaker.clear() else skippedOnSpeaker.remove(mediaItem)
             publishSongPlaying()
             nowPlayingId = mediaItem?.mediaId
             if (mediaItem?.mediaId != videoModeSongId) videoModeSongId = null

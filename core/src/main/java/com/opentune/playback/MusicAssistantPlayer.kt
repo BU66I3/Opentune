@@ -108,7 +108,11 @@ class MusicAssistantPlayer(
     private val itemsById = HashMap<String, MediaItem>()
     private val handler = Handler(Looper.getMainLooper())
 
-    internal data class PhoneQueue(val items: List<MediaItem>, val index: Int)
+    internal data class PhoneQueue(
+        val items: List<MediaItem>,
+        val index: Int,
+        val skipped: List<Int> = emptyList(),
+    )
     private var original: PhoneQueue? = null
     // A phone-only row can be removed before the transfer settles, without ever getting a speaker ID.
     private val removedDuringTransfer = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<MediaItem, Boolean>())
@@ -129,7 +133,11 @@ class MusicAssistantPlayer(
                 ?: (sent.index + at).takeIf { sent.items.getOrNull(it)?.mediaId == row.item.mediaId }
                 ?: return null
             val kept = sent.items.filterNot { it in removedDuringTransfer }
-            return PhoneQueue(kept, index - sent.items.take(index).count { it in removedDuringTransfer })
+            val atPhone = index - sent.items.take(index).count { it in removedDuringTransfer }
+            val skipped = synchronized(handed) {
+                (sent.index until atPhone).filter { i -> itemsById.values.none { it === kept[i] } }
+            }
+            return PhoneQueue(kept, atPhone, skipped)
         }
         // itemsById retains earlier receipts even after a listener removes the row. A
         // never-received item follows its nearest surviving predecessor, including when
@@ -149,15 +157,22 @@ class MusicAssistantPlayer(
             else if (id in present) anchor = id
         }
         val items = sent.items.take(sent.index).toMutableList()
-        items.addAll(after.remove(null).orEmpty())
+        val skipped = mutableListOf<Int>()
+        fun restoreAfter(id: String?) {
+            for (item in after.remove(id).orEmpty()) {
+                skipped += items.size
+                items.add(item)
+            }
+        }
+        restoreAfter(null)
         var index = -1
         shown.forEachIndexed { i, row ->
             if (i == at) index = items.size
             if (row.item.localConfiguration != null) items.add(row.item)
-            items.addAll(after.remove(row.id).orEmpty())
+            restoreAfter(row.id)
         }
         items.addAll(sent.items.drop(end))
-        return PhoneQueue(items, index)
+        return PhoneQueue(items, index, skipped)
     }
 
     init {
