@@ -1059,8 +1059,8 @@ class PlaybackService : MediaLibraryService() {
                 delay(350)
                 val session = mediaSession ?: return@collectLatest
                 if (session.getSubscribedControllers(CarLibrary.RECENT).isEmpty()) return@collectLatest
-                val count = withContext(Dispatchers.IO) { car.children(CarLibrary.RECENT, null).size }
-                mediaSession?.notifyChildrenChanged(CarLibrary.RECENT, count, null)
+                val count = withContext(Dispatchers.IO) { car.changedRecentCount() } ?: return@collectLatest
+                if (mediaSession === session) session.notifyChildrenChanged(CarLibrary.RECENT, count, null)
             }
         }
         scope.launch { skipDisliked(player) }
