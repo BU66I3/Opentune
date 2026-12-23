@@ -54,6 +54,8 @@ object Audiobooks {
 
     /** Remembers where [chapterId] is up to, from the player as it plays. */
     fun save(chapterId: String, positionMs: Long, title: String, author: String) {
+        // A pause during preparation may report zero before any audio has played.
+        if (positionMs <= 0) return
         val book = bookOf(chapterId)
         val known = _progress.value[book]
         _progress.value = (_progress.value + (book to Progress(book, chapterId, positionMs, System.currentTimeMillis(), known?.title ?: title, known?.author ?: author)))

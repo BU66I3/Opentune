@@ -265,6 +265,35 @@ class PodcastSyncTest {
         }
     }
 
+    @Test fun onlyTheNewRelayReceivesUnchangedPartsAndEmptyPartsNeverRemoveShows() = runBlocking {
+        val sent = Channel<List<String>>(Channel.UNLIMITED)
+        val pool = object : RoomTransport {
+            override val connected = MutableStateFlow(1)
+            override val events = MutableSharedFlow<NostrEvent>()
+            override fun reachable() = listOf("first", "second").take(connected.value)
+            override fun start() {}
+            override fun close() {}
+            override fun publish(event: NostrEvent) = sent.trySend(reachable()).isSuccess
+            override fun publish(event: NostrEvent, relays: Collection<String>) = sent.trySend(relays.toList()).isSuccess
+        }
+        val received = Channel<PodcastBackup>(Channel.UNLIMITED)
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { followed },
+            { received.trySend(it) }, interval = 1, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                assertEquals(listOf("first"), sent.receive())
+                pool.connected.value = 2
+                assertEquals(listOf("second"), sent.receive())
+                pool.events.emit(mail.event(PodcastPart("other", 0, PodcastBackup()), 11))
+                pool.events.emit(mail.event(PodcastPart("other", 0, followed), 12))
+                assertEquals(followed, received.receive())
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
     // A relay holding another copy than the one sent (from before a restart) gets it again.
     @Test fun anotherCopyReplayedIsSentAgain() = runBlocking {
         val sent = Channel<PodcastPart>(Channel.UNLIMITED)

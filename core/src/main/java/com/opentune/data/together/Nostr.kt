@@ -163,6 +163,8 @@ class RelayPool(
     /** Cuts short every relay's wait before its next try (see [wake]). */
     private val wakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
+    private val accepted = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 128)
+    override val acceptedEvents: SharedFlow<Pair<String, String>> = accepted
     private val _events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 256)
     override val events: SharedFlow<NostrEvent> = _events.asSharedFlow()
 
@@ -234,6 +236,7 @@ class RelayPool(
                 when ((msg.getOrNull(2) as? JsonPrimitive)?.content) {
                     "true" -> {
                         RelayHealth.accepted(url)
+                        accepted.tryEmit(url to id)
                         // How long the relay took to take it: its speed, measured on every event sent, as
                         // most no longer come back here (they go to the other devices' inboxes).
                         synchronized(recent) { answering[id]?.remove(url) }?.let { RelayHealth.passedOn(url, System.currentTimeMillis() - it) }
@@ -310,17 +313,22 @@ class RelayPool(
         return RelayHealth.ranked(opened.filter { RelayHealth.mayPublish(it, now) }, now)
     }
 
-    override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+    override fun publish(event: NostrEvent, relays: Collection<String>) = sendTo(event, relays, fallback = true)
+
+    override fun publishOnly(event: NostrEvent, relays: Collection<String>) = sendTo(event, relays, fallback = false)
+
+    private fun sendTo(event: NostrEvent, relays: Collection<String>, fallback: Boolean): Boolean {
         val now = System.currentTimeMillis()
         val chosen = synchronized(open) { relays.filter { it in open } }.filter { RelayHealth.mayPublish(it, now) }
         val targets = chosen.mapNotNull { synchronized(sockets) { sockets[it] } }
-        if (targets.isEmpty()) return publish(event)
+        if (targets.isEmpty()) return fallback && publish(event)
         synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
         synchronized(recent) { recent[event.id] = frame }
         await(event, chosen, now)
-        targets.forEach { it.send(frame) }
-        return true
+        var sent = 0
+        targets.forEach { if (it.send(frame)) sent++ }
+        return if (fallback) true else sent == relays.size
     }
 
     /** Notes that [event], sent to [to] at [now], should come back from each, and counts the ones overdue. */

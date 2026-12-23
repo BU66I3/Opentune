@@ -286,7 +286,11 @@ object Connect {
     fun setSyncPodcasts(on: Boolean) {
         if (_syncPodcasts.value == on || (on && _group.value == null)) return
         _syncPodcasts.value = on
-        prefs?.edit { putBoolean("sync_podcasts", on) }
+        prefs?.edit {
+            putBoolean("sync_podcasts", on)
+            if (on) remove("podcast_cleanup_group")
+            else putString("podcast_cleanup_group", _group.value?.tag)
+        }
         restart()
     }
 
@@ -894,6 +898,9 @@ object Connect {
             // A watch keeps no history of its own to count.
             val sharing = _syncPlays.value && form != "watch"
             val podcasts = _syncPodcasts.value && form == "phone"
+            val cleanup = if (form == "phone") prefs?.let {
+                PodcastCleanup(it, group.tag, myId, Together.RELAYS)
+            } else null
             // With account sync on, the account's door is listened at on the same connections.
             // Only where someone can be asked to let a device in.
             val accountDoor = if (_accountSync.value == true && answersKnocks) ConnectInvite.forAccount(group, accountEpoch) else null
@@ -929,7 +936,17 @@ object Connect {
                 playsSync = PlaysSync(plays, myId, pool, PrefsPlaysStore(prefs ?: error("Connect not initialised")), jobs).also { it.start() }
             }
             podcastMail?.let {
-                podcastSync = PodcastSync(it, myId, pool).also { sync -> sync.start(jobs) }
+                podcastSync = PodcastSync(it, myId, pool, cleanup = cleanup).also { sync -> sync.start(jobs) }
+            }
+            if (!podcasts && cleanup != null) {
+                podcastCleanupJob = jobs.launch {
+                    if (prefs?.getString("podcast_cleanup_group", null) == group.tag && cleanup.lastDate == 0L) {
+                        val current = com.opentune.data.podcasts.Podcasts.snapshot()
+                        cleanup.includePreviousParts(PodcastMail.parts(myId, current).size)
+                        prefs?.edit()?.remove("podcast_cleanup_group")?.apply()
+                    }
+                    if (cleanup.pending()) cleanup.clear(PodcastMail(group.secret), pool)
+                }
             }
             main.launch { box.waiting.collect { _waiting.value = it } }.also { waitingJob = it }
             accountDoorJob = accountDoor?.let { door ->
@@ -1028,6 +1045,7 @@ object Connect {
     )
 
     private var podcastSync: PodcastSync? = null
+    private var podcastCleanupJob: Job? = null
     private var mailbox: WatchMailbox? = null
     @Volatile private var playMail: PlayMail? = null
     private var playsSync: PlaysSync? = null
@@ -1104,6 +1122,8 @@ object Connect {
         session?.let { took = it.tookAt }
         mailbox?.stop()
         mailbox = null
+        podcastCleanupJob?.cancel()
+        podcastCleanupJob = null
         podcastSync?.stop()
         podcastSync = null
         playsSync?.stop()

@@ -129,8 +129,11 @@ object Podcasts {
     suspend fun restore(backup: PodcastBackup) = withContext(Dispatchers.IO) {
         writes.withLock {
             val f = checkNotNull(file) { "Podcasts not initialised" }
-            writeFile(f, synchronized(this@Podcasts) { snapshot().mergedWith(backup) })
-            synchronized(this@Podcasts) { applyBackup(snapshot().mergedWith(backup)) }
+            val before = snapshot()
+            val imported = backup.asImport(before, System.currentTimeMillis())
+            writeFile(f, before.mergedWith(imported))
+            // Keep the same follow dates if a concurrent local edit occurred during the write.
+            synchronized(this@Podcasts) { applyBackup(snapshot().mergedWith(imported)) }
         }
         // An import is the person's own change: shared with their other devices (see PodcastSync).
         synchronized(this@Podcasts) { revision.value++ }

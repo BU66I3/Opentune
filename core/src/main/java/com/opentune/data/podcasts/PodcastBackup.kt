@@ -31,6 +31,15 @@ data class PodcastBackup internal constructor(
         )
     }
 
+    /** An explicit import is a new follow, even when an earlier unfollow is newer than the file. */
+    internal fun asImport(local: PodcastBackup, now: Long): PodcastBackup = copy(
+        followedAt = shows.associate { show ->
+            val id = show.browseId
+            id to maxOf(now, (local.removedAt[digest(id)] ?: 0L) + 1, (local.followedAt[id] ?: 0L) + 1)
+        },
+        removedAt = emptyMap(),
+    )
+
     /** Per-show and per-episode decisions make duplicates, partial deliveries and replays harmless. */
     internal fun mergedWith(other: PodcastBackup): PodcastBackup {
         val removed = latest(removedAt, other.removedAt).toMutableMap()

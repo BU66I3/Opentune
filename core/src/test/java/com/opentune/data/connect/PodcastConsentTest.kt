@@ -81,7 +81,13 @@ class PodcastConsentTest {
         Podcasts.restore(data)
         assertTrue(Podcasts.changes.value > before)
         val after = Podcasts.changes.value
+        // A replay from before the import cannot undo it, but a later unfollow can.
         Podcasts.mergeShared(data.subscription(data.shows.single(), false, 105))
+        assertTrue(Podcasts.isSubscribed("MPSP1"))
+        assertEquals(after, Podcasts.changes.value)
+        val imported = Podcasts.snapshot()
+        val later = imported.followedAt.getValue("MPSP1") + 1
+        Podcasts.mergeShared(imported.subscription(data.shows.single(), false, later))
         assertFalse(Podcasts.isSubscribed("MPSP1"))
         assertEquals(after, Podcasts.changes.value)
     }

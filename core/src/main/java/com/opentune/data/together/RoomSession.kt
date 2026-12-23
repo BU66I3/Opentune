@@ -63,6 +63,13 @@ internal interface RoomTransport {
      * none of them is open. False if none took it.
      */
     fun publish(event: NostrEvent, relays: Collection<String>): Boolean = publish(event)
+    /** Targeted replication must never fall back to broadcasting after a disconnect. */
+    fun publishOnly(event: NostrEvent, relays: Collection<String>): Boolean =
+        relays.isNotEmpty() && publish(event, relays)
+    /** Successful relay acknowledgements, as relay URL and event ID. */
+    val acceptedEvents: kotlinx.coroutines.flow.Flow<Pair<String, String>>
+        get() = kotlinx.coroutines.flow.emptyFlow()
+
     /** The relays this device hears on now (open, subscribed), in the pool's order; empty where it can't tell. */
     fun hearing(): List<String> = emptyList()
     /** The relays an event may go to now (open, not refusing), the most dependable first; empty where it can't tell. */

@@ -37,6 +37,31 @@ class PodcastRestoreTest {
         Podcasts.init(context)
     }
 
+    @Test fun importingAnUnfollowedShowWinsLocallyAndOnAPairedDevice() = runBlocking {
+        for (sharing in listOf(false, true)) {
+            fresh()
+            val show = PodcastShow("MPSPrestore", "Show")
+            Podcasts.setSubscribed(show, true)
+            val exported = Podcasts.snapshot()
+            Podcasts.setSubscribed(show, false)
+            val peer = Podcasts.snapshot()
+            if (sharing) Podcasts.mergeShared(peer)
+            Podcasts.restore(exported)
+            assertTrue(Podcasts.isSubscribed(show.browseId))
+            val restored = Podcasts.snapshot()
+            assertTrue(restored.removedAt.isEmpty())
+            if (sharing) {
+                assertEquals(listOf(show), peer.mergedWith(restored).shows)
+                Podcasts.mergeShared(peer)
+                assertTrue(Podcasts.isSubscribed(show.browseId))
+            }
+            Podcasts.settled()
+            Podcasts.reset()
+            Podcasts.init(context)
+            assertTrue(Podcasts.isSubscribed(show.browseId))
+        }
+    }
+
     @Test fun aFailedWriteLeavesEverythingAsItWas() = runBlocking {
         fresh()
         Podcasts.setSubscribed(PodcastShow("MPSPkept", "Kept"), true)
