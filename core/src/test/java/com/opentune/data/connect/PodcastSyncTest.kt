@@ -6,6 +6,8 @@ import com.opentune.data.podcasts.PodcastFeeds
 import com.opentune.data.podcasts.PodcastShow
 import com.opentune.data.podcasts.Podcasts
 import com.opentune.data.together.NostrEvent
+import com.opentune.data.together.Refusal
+import com.opentune.data.together.RelayReceipt
 import com.opentune.data.together.RoomTransport
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -390,5 +392,67 @@ class PodcastSyncTest {
         }
         assertTrue(received.tryReceive().isFailure)
         assertTrue(sent.tryReceive().isFailure)
+    }
+
+    private inner class PairOfRelays : RoomTransport {
+        val sent = Channel<Pair<String, Int>>(Channel.UNLIMITED)
+        var pauseSecond = false
+        var paused = false
+        override val connected = MutableStateFlow(1)
+        override val events = MutableSharedFlow<NostrEvent>()
+        override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 8)
+        override fun hearing() = listOf("a", "b").take(connected.value)
+        override fun reachable() = hearing().filterNot { it == "b" && paused }
+        override fun start() {}
+        override fun close() {}
+        override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
+        override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+            val url = relays.single()
+            val index = checkNotNull(mail.open(event)).index
+            val refusal = if (pauseSecond && url == "b" && index == 1) {
+                pauseSecond = false
+                paused = true
+                Refusal.RateLimited
+            } else null
+            sent.trySend(url to index)
+            return receipts.tryEmit(RelayReceipt(url, event.id, refusal))
+        }
+    }
+
+    @Test fun rateLimitedRelayContinuesWithTheFirstMissingPart() = runBlocking {
+        val pool = PairOfRelays().apply { connected.value = 2; pauseSecond = true }
+        val revision = MutableStateFlow(0L)
+        val sync = PodcastSync(mail, "phone", pool, revision, { followed.copy(progress = listOf(played)) },
+            {}, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                val first = List(4) { pool.sent.receive() }
+                assertEquals(listOf(0, 1), first.filter { it.first == "a" }.map { it.second })
+                assertEquals(listOf(0, 1), first.filter { it.first == "b" }.map { it.second })
+                delay(30)
+                pool.paused = false
+                revision.value++
+                assertEquals("b" to 1, pool.sent.receive())
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    @Test fun staleReplayAndNewConnectionInOnePassRepairBothRelays() = runBlocking {
+        val pool = PairOfRelays()
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { followed }, {}, interval = 100, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                assertEquals("a" to 0, pool.sent.receive())
+                pool.connected.value = 2
+                pool.events.emit(mail.event(PodcastPart("phone", 0, PodcastBackup()), 10))
+                assertEquals(setOf("a" to 0, "b" to 0), List(2) { pool.sent.receive() }.toSet())
+            }
+        } finally {
+            sync.stop()
+        }
     }
 }

@@ -154,6 +154,11 @@ object Connect {
         _sendPicks.value = p.getBoolean("send_picks", false)
         _keepInBackground.value = p.getBoolean("keep_in_background", false)
         _syncPodcasts.value = _group.value != null && p.getBoolean("sync_podcasts", false)
+        if (form == "phone") {
+            podcastErasure = PodcastCleanupQueue(p, sealer, myId, Together.RELAYS) { urls ->
+                RelayPool(urls, emptyList())
+            }
+        }
         _syncPlays.value = p.getBoolean("sync_plays", true)
         _syncAddons.value = p.getBoolean("sync_addons", false)
         rememberWatches()
@@ -303,12 +308,16 @@ object Connect {
 
     fun setSyncPodcasts(on: Boolean) {
         if (_syncPodcasts.value == on || (on && _group.value == null)) return
+        if (on) {
+            _group.value?.let { group ->
+                podcastCleanupJob?.cancel()
+                podcastErasure?.forget(group.tag)
+                // A first opt-in on a new build has no unknown uploads to erase.
+                podcastErasure?.parts(group.tag)?.let { if (it.lastDate == 0L) it.markMigrated() }
+            }
+        } else retirePodcastParts()
         _syncPodcasts.value = on
-        prefs?.edit {
-            putBoolean("sync_podcasts", on)
-            if (on) remove("podcast_cleanup_group")
-            else putString("podcast_cleanup_group", _group.value?.tag)
-        }
+        prefs?.edit { putBoolean("sync_podcasts", on) }
         restart()
     }
 
@@ -565,12 +574,14 @@ object Connect {
 
     /** Leaves the group altogether: this device forgets it, and is in no group until paired again. */
     fun leave() {
+        retirePodcastParts()
         prefs?.edit { remove("heard_left"); remove("moved_from") }
         stopSession()
         _group.value = null
         _syncPodcasts.value = false
         prefs?.edit { remove("sync_podcasts") }
         sealedPut("secret", null); sealedPut("former", null)
+        resumePodcastCleanup()
     }
 
     /** [ensureGroup] from a background thread: the group is made, its restart left to the main one. */
@@ -615,6 +626,7 @@ object Connect {
             // What was heard in the old group stays behind: only what the device letting this one in named comes along.
             putString("heard_left", LeftGroups.onJoin(knownLeft, leftTags(), group.tag, origin, heeded).joinToString(","))
         }
+        retirePodcastParts()
         _group.value = group
         // A new Connect group must get fresh consent before it can see private feeds.
         _syncPodcasts.value = false
@@ -911,6 +923,7 @@ object Connect {
     private fun restart() {
         stopSession()
         invites.reopen()
+        resumePodcastCleanup()
         val group = _group.value ?: return
         val player = connection ?: return
         if (!_enabled.value) return
@@ -938,9 +951,10 @@ object Connect {
             // A watch keeps no history of its own to count.
             val sharing = _syncPlays.value && form != "watch"
             val podcasts = _syncPodcasts.value && form == "phone"
-            val cleanup = if (form == "phone") prefs?.let {
-                PodcastCleanup(it, group.tag, myId, Together.RELAYS)
-            } else null
+            val cleanup = if (podcasts) podcastErasure?.parts(group.tag) else null
+            if (cleanup != null && !cleanup.migrated()) withContext(Dispatchers.Default) {
+                cleanup.includePreviousParts(PodcastMail.parts(myId, com.opentune.data.podcasts.Podcasts.snapshot()).size)
+            }
             val addonSharing = _syncAddons.value && form != "watch"
             // With account sync on, the account's door is listened at on the same connections.
             // Only where someone can be asked to let a device in.
@@ -980,16 +994,6 @@ object Connect {
             }
             podcastMail?.let {
                 podcastSync = PodcastSync(it, myId, pool, cleanup = cleanup).also { sync -> sync.start(jobs) }
-            }
-            if (!podcasts && cleanup != null) {
-                podcastCleanupJob = jobs.launch {
-                    if (prefs?.getString("podcast_cleanup_group", null) == group.tag && cleanup.lastDate == 0L) {
-                        val current = com.opentune.data.podcasts.Podcasts.snapshot()
-                        cleanup.includePreviousParts(PodcastMail.parts(myId, current).size)
-                        prefs?.edit()?.remove("podcast_cleanup_group")?.apply()
-                    }
-                    if (cleanup.pending()) cleanup.clear(PodcastMail(group.secret), pool)
-                }
             }
             addonMail?.let { addons ->
                 addonsSync = AddonsSync(addons, myId, pool, com.opentune.data.addons.AddonSyncList(), PrefsAddonSyncStore(prefs ?: error("Connect not initialised")), mailJobs ?: mailScope(),
@@ -1099,6 +1103,36 @@ object Connect {
 
     private var podcastSync: PodcastSync? = null
     private var podcastCleanupJob: Job? = null
+    private var podcastErasure: PodcastCleanupQueue? = null
+
+    // Capture the outgoing group before leave/join drops its key, including while disabled.
+    private fun retirePodcastParts() {
+        val group = _group.value ?: return
+        val queue = podcastErasure ?: return
+        podcastSync?.stop()
+        val parts = queue.parts(group.tag)
+        val previous = prefs?.getString("podcast_cleanup_group", null) == group.tag
+        if ((_syncPodcasts.value || previous) && !parts.migrated()) {
+            parts.includePreviousParts(PodcastMail.parts(myId, com.opentune.data.podcasts.Podcasts.snapshot()).size)
+        }
+        queue.enqueue(group)
+        if (previous) prefs?.edit { remove("podcast_cleanup_group") }
+    }
+
+    private fun resumePodcastCleanup() {
+        val queue = podcastErasure ?: return
+        if (!_enabled.value || connection == null) return
+        // Recover a disabled share left by a build predating the sealed cleanup queue.
+        val group = _group.value
+        if (group != null) {
+            if (_syncPodcasts.value && group.tag in queue.pending()) queue.forget(group.tag)
+            if (!_syncPodcasts.value && group.tag !in queue.pending()) retirePodcastParts()
+        }
+        if (queue.pending().isNotEmpty()) {
+            podcastCleanupJob = main.launch(Dispatchers.IO) { queue.drain() }
+        }
+    }
+
     private var mailbox: WatchMailbox? = null
     @Volatile private var playMail: PlayMail? = null
     private var playsSync: PlaysSync? = null

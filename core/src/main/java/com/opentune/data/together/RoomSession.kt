@@ -52,6 +52,9 @@ internal interface RoomPlayer {
 }
 
 
+/** A relay's answer to one event, distinct from accepting a frame into the socket queue. */
+data class RelayReceipt(val url: String, val id: String, val refusal: Refusal? = null)
+
 /** Where a room's events go and come from; the relays in the app. */
 internal interface RoomTransport {
     val events: SharedFlow<NostrEvent>
@@ -68,10 +71,11 @@ internal interface RoomTransport {
     /** Targeted replication must never fall back to broadcasting after a disconnect. */
     fun publishOnly(event: NostrEvent, relays: Collection<String>): Boolean =
         relays.isNotEmpty() && publish(event, relays)
-    /** Successful relay acknowledgements, as relay URL and event ID. */
-    val acceptedEvents: kotlinx.coroutines.flow.Flow<Pair<String, String>>
-        get() = kotlinx.coroutines.flow.emptyFlow()
+    /** Local transports can report delivery synchronously without a separate reply. */
+    val receipts: kotlinx.coroutines.flow.Flow<RelayReceipt>? get() = null
 
+    /** A relay known to hold this incoming event, if the transport can identify it. */
+    fun receivedFrom(event: NostrEvent): String? = null
     /** The relays this device hears on now (open, subscribed), in the pool's order; empty where it can't tell. */
     fun hearing(): List<String> = emptyList()
     /** The relays an event may go to now (open, not refusing), the most dependable first; empty where it can't tell. */

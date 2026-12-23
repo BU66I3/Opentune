@@ -1,6 +1,15 @@
 package com.opentune.data.podcasts
 
+import com.opentune.data.connect.ConnectGroup
+import com.opentune.data.connect.PodcastMail
+import com.opentune.data.connect.PodcastSync
+import com.opentune.data.together.NostrEvent
+import com.opentune.data.together.RoomTransport
 import java.io.File
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -44,16 +53,31 @@ class PodcastRestoreTest {
             Podcasts.setSubscribed(show, true)
             val exported = Podcasts.snapshot()
             Podcasts.setSubscribed(show, false)
-            val peer = Podcasts.snapshot()
-            if (sharing) Podcasts.mergeShared(peer)
-            Podcasts.restore(exported)
-            assertTrue(Podcasts.isSubscribed(show.browseId))
-            val restored = Podcasts.snapshot()
-            assertTrue(restored.removedAt.isEmpty())
-            if (sharing) {
-                assertEquals(listOf(show), peer.mergedWith(restored).shows)
-                Podcasts.mergeShared(peer)
+            val peer = MutableStateFlow(Podcasts.snapshot())
+            val relay = object : RoomTransport {
+                override val events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 16)
+                override val connected = MutableStateFlow(1)
+                override fun start() {}
+                override fun close() {}
+                override fun publish(event: NostrEvent) = events.tryEmit(event)
+            }
+            val mail = PodcastMail(ConnectGroup.generate().secret)
+            val phone = PodcastSync(mail, "phone", relay, interval = 5, pace = 0)
+            val other = PodcastSync(mail, "other", relay, MutableStateFlow(0L), { peer.value },
+                { peer.value = peer.value.mergedWith(it) }, interval = 5, pace = 0)
+            try {
+                if (sharing) {
+                    other.start(this)
+                    phone.start(this)
+                }
+                Podcasts.restore(exported)
+                if (sharing) withTimeout(5000) { peer.first { it.shows == listOf(show) } }
+                else assertTrue(peer.value.shows.isEmpty())
                 assertTrue(Podcasts.isSubscribed(show.browseId))
+                assertTrue(Podcasts.snapshot().removedAt.isEmpty())
+            } finally {
+                phone.stop()
+                other.stop()
             }
             Podcasts.settled()
             Podcasts.reset()

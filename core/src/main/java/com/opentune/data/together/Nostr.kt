@@ -130,8 +130,8 @@ class RelayPool(
     private val heard = mutableMapOf<String, Long>()
     /** Relays dropped on purpose by [refresh], to connect again without a pause. */
     private val hurry = mutableSetOf<String>()
-    private val seen = object : LinkedHashMap<String, Unit>(256, .75f, false) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?) = size > 2000
+    private val seen = object : LinkedHashMap<String, String>(256, .75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 2000
     }
     private val jobs = mutableListOf<Job>()
     /** Relays whose subscription was closed on their side: open, but heard nothing on. */
@@ -163,8 +163,8 @@ class RelayPool(
     /** Cuts short every relay's wait before its next try (see [wake]). */
     private val wakeups = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
-    private val accepted = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 128)
-    override val acceptedEvents: SharedFlow<Pair<String, String>> = accepted
+    private val replies = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 128)
+    override val receipts: SharedFlow<RelayReceipt> = replies.asSharedFlow()
     private val _events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 256)
     override val events: SharedFlow<NostrEvent> = _events.asSharedFlow()
 
@@ -199,7 +199,8 @@ class RelayPool(
                     synchronized(open) { open += url; through -= url; heard[url] = System.currentTimeMillis(); _connected.value = open.size; counted() }
                     backoff = 2_000L
                     opened = true
-                    webSocket.send(subscription())
+                    // With no filters this is a write-only cleanup connection.
+                    if (filters.isNotEmpty()) webSocket.send(subscription())
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -231,10 +232,11 @@ class RelayPool(
         val msg = runCatching { json.parseToJsonElement(text) as? JsonArray }.getOrNull() ?: return
         when ((msg.getOrNull(0) as? JsonPrimitive)?.contentOrNull) {
             "EVENT" -> {
+                if (filters.isEmpty()) return
                 val event = (msg.getOrNull(2) as? JsonObject)?.let(NostrEvent::parse) ?: return
                 // One of this pool's own, back: the relay passes events on (its speed is its OK's).
                 if (synchronized(recent) { awaiting[event.id]?.remove(url) } != null) RelayHealth.delivered(url)
-                val fresh = synchronized(seen) { seen.put(event.id, Unit) == null }
+                val fresh = synchronized(seen) { seen.put(event.id, url) == null }
                 if (fresh) _events.tryEmit(event)
             }
             "EOSE" -> synchronized(open) { if (url in open && through.add(url)) counted() }
@@ -243,18 +245,24 @@ class RelayPool(
                 val reason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull.orEmpty()
                 when ((msg.getOrNull(2) as? JsonPrimitive)?.content) {
                     "true" -> {
-                        RelayHealth.accepted(url)
-                        accepted.tryEmit(url to id)
+                        if (filters.isNotEmpty()) RelayHealth.accepted(url)
+                        replies.tryEmit(RelayReceipt(url, id))
                         // How long the relay took to take it: its speed, measured on every event sent, as
                         // most no longer come back here (they go to the other devices' inboxes).
                         synchronized(recent) { answering[id]?.remove(url) }?.let { RelayHealth.passedOn(url, System.currentTimeMillis() - it) }
                     }
-                    "false" -> refused(url, reason, resend = synchronized(recent) { recent[id] })
+                    "false" -> {
+                        val why = Refusal.of(reason)
+                        // Refusing a cleanup event must not disconnect the normal Connect session.
+                        if (filters.isNotEmpty()) refused(url, reason, resend = synchronized(recent) { recent[id] })
+                        replies.tryEmit(RelayReceipt(url, id, why))
+                    }
                 }
             }
             "AUTH" -> (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull?.let { synchronized(open) { challenges[url] = it } }
             // The subscription itself turned away: what's said is read the same way.
             "CLOSED" -> {
+                if (filters.isEmpty()) return
                 val reason = (msg.getOrNull(2) as? JsonPrimitive)?.contentOrNull.orEmpty()
                 synchronized(open) { unsubscribed += url }
                 val handled = if (reason.isBlank()) { Log.w(TAG, "$url: $text"); false } else refused(url, reason, resend = subscription())
@@ -312,6 +320,8 @@ class RelayPool(
         }
     }
 
+    override fun receivedFrom(event: NostrEvent) = synchronized(seen) { seen[event.id]?.ifEmpty { null } }
+
     /** The relays heard on now, the best of them (by [RelayHealth.ranked]) first. */
     override fun hearing(): List<String> = RelayHealth.ranked(synchronized(open) { urls.filter { it in open && it !in unsubscribed } })
 
@@ -330,10 +340,10 @@ class RelayPool(
         val chosen = synchronized(open) { relays.filter { it in open } }.filter { RelayHealth.mayPublish(it, now) }
         val targets = chosen.mapNotNull { synchronized(sockets) { sockets[it] } }
         if (targets.isEmpty()) return fallback && publish(event)
-        synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
+        synchronized(seen) { seen[event.id] = "" } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
         synchronized(recent) { recent[event.id] = frame }
-        await(event, chosen, now)
+        if (filters.isNotEmpty()) await(event, chosen, now)
         var sent = 0
         targets.forEach { if (it.send(frame)) sent++ }
         return if (fallback) true else sent == relays.size
@@ -358,13 +368,13 @@ class RelayPool(
 
     /** Sends [event] to every connected relay that takes it; false if none is connected. */
     override fun publish(event: NostrEvent): Boolean {
-        synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
+        synchronized(seen) { seen[event.id] = "" } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
         val now = System.currentTimeMillis()
         synchronized(recent) { recent[event.id] = frame }
         val chosen = synchronized(open) { open.toList() }.filter { RelayHealth.mayPublish(it, now) }
         val targets = chosen.mapNotNull { synchronized(sockets) { sockets[it] } }
-        await(event, chosen, now)
+        if (filters.isNotEmpty()) await(event, chosen, now)
         targets.forEach { it.send(frame) }
         return targets.isNotEmpty()
     }

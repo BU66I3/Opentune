@@ -1,6 +1,9 @@
 package com.opentune.data.connect
 
 import android.content.Context
+import com.opentune.data.SecretSealer
+import com.opentune.data.together.Refusal
+import com.opentune.data.together.RelayReceipt
 import com.opentune.data.podcasts.PodcastBackup
 import com.opentune.data.together.NostrEvent
 import com.opentune.data.together.RoomTransport
@@ -31,7 +34,7 @@ class PodcastCleanupTest {
             var open = "a"
             override val connected = MutableStateFlow(1)
             override val events = MutableSharedFlow<NostrEvent>()
-            override val acceptedEvents = MutableSharedFlow<Pair<String, String>>()
+            override val receipts = MutableSharedFlow<RelayReceipt>()
             override fun reachable() = listOf(open)
             override fun start() {}
             override fun close() {}
@@ -40,14 +43,15 @@ class PodcastCleanupTest {
         }
         fun restored() = PodcastCleanup(prefs, "group", "phone", listOf("a", "b"))
         val cleanup = restored()
-        cleanup.remember(2, 100)
+        cleanup.remember("a", 2, 100)
+        cleanup.remember("b", 2, 100)
         withTimeout(10_000) {
             val first = launch { cleanup.clear(mail, pool, 500) }
             val (url, event) = sent.receive()
             assertEquals("a", url)
             assertEquals(PodcastPart("phone", 2, PodcastBackup()), mail.open(event))
-            pool.acceptedEvents.emit("b" to event.id)
-            pool.acceptedEvents.emit("a" to event.id)
+            pool.receipts.emit(RelayReceipt("b", event.id))
+            pool.receipts.emit(RelayReceipt("a", event.id))
             while (prefs.all.keys.any { it.endsWith("_a") && prefs.getStringSet(it, emptySet())!!.isNotEmpty() }) kotlinx.coroutines.delay(5)
             first.cancelAndJoin()
             assertTrue(restored().pending())
@@ -57,9 +61,129 @@ class PodcastCleanupTest {
             val (second, next) = sent.receive()
             assertEquals("b", second)
             assertEquals(PodcastPart("phone", 2, PodcastBackup()), mail.open(next))
-            pool.acceptedEvents.emit(second to next.id)
+            pool.receipts.emit(RelayReceipt(second, next.id))
             retry.join()
             assertFalse(restored().pending())
+        }
+    }
+
+    private val prefs get() = RuntimeEnvironment.getApplication().getSharedPreferences("retired", Context.MODE_PRIVATE)
+
+    private class Relay(private val refusal: Refusal? = null) : RoomTransport {
+        val sent = mutableListOf<NostrEvent>()
+        var closed = false
+        override val connected = MutableStateFlow(1)
+        override val events = MutableSharedFlow<NostrEvent>()
+        override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 8)
+        override fun reachable() = listOf("a")
+        override fun start() {}
+        override fun close() { closed = true }
+        override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
+        override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+            assertEquals(listOf("a"), relays.toList())
+            sent.add(event)
+            return receipts.tryEmit(RelayReceipt("a", event.id, refusal))
+        }
+    }
+
+    @Test fun formerGroupSurvivesRestartAndOnlyErasesTheRelayThatReceivedData() = runBlocking {
+        val group = ConnectGroup.generate()
+        val sealer = object : SecretSealer {
+            override fun seal(plain: String): String {
+                check(plain == group.encoded)
+                return "sealed"
+            }
+            override fun open(sealed: String): String {
+                check(sealed == "sealed")
+                return group.encoded
+            }
+            override fun forget() = error("Unexpected key deletion")
+        }
+        val relay = Relay()
+        fun queue() = PodcastCleanupQueue(prefs, sealer, "phone", listOf("a", "b")) { urls ->
+            assertEquals(listOf("a"), urls)
+            relay
+        }
+        val before = queue()
+        before.parts(group.tag).remember("a", 2, 100)
+        before.enqueue(group)
+        assertFalse(prefs.all.values.contains(group.encoded))
+        val restored = queue()
+        assertEquals(setOf(group.tag), restored.pending())
+        withTimeout(5000) { restored.drain() }
+        assertEquals(PodcastPart("phone", 2, PodcastBackup()), PodcastMail(group.secret).open(relay.sent.single()))
+        assertTrue(relay.closed)
+        assertTrue(queue().pending().isEmpty())
+        assertFalse(prefs.all.values.contains("sealed"))
+    }
+
+    @Test fun keystoreFailureNeverFallsBackToPlaintextAndSealingIsRetried() = runBlocking {
+        val group = ConnectGroup.generate()
+        var locked = true
+        val sealer = object : SecretSealer {
+            override fun seal(plain: String): String {
+                check(!locked)
+                return "sealed"
+            }
+            override fun open(sealed: String) = group.encoded
+            override fun forget() = error("Unexpected key deletion")
+        }
+        val queue = PodcastCleanupQueue(prefs, sealer, "phone", listOf("a")) {
+            assertTrue(prefs.all.values.contains("sealed"))
+            Relay()
+        }
+        queue.parts(group.tag).remember("a", 0, 10)
+        queue.enqueue(group)
+        assertFalse(prefs.all.values.contains(group.encoded))
+        assertEquals(setOf(group.tag), queue.pending())
+        locked = false
+        withTimeout(5000) { queue.drain() }
+        assertTrue(queue.pending().isEmpty())
+    }
+
+    @Test fun permanentRefusalKeepsPartWithoutRetryingAfterRestart() = runBlocking {
+        fun restored() = PodcastCleanup(prefs, "group", "phone", listOf("a", "b"))
+        val relay = Relay(Refusal.Unwelcome)
+        restored().remember("a", 1, 100)
+        withTimeout(5000) { restored().clear(PodcastMail(ConnectGroup.generate().secret), relay, 50) }
+        assertTrue(restored().pending())
+        assertTrue(restored().due().isEmpty())
+        assertEquals(1, relay.sent.size)
+    }
+
+    @Test fun estimateRunsOncePerGroupEvenAfterARecentWrite() {
+        fun parts(tag: String) = PodcastCleanup(prefs, tag, "phone", listOf("a"))
+        parts("first").remember("a", 2, 100)
+        parts("first").includePreviousParts(2)
+        parts("first").includePreviousParts(6)
+        parts("second").includePreviousParts(1)
+        assertEquals(setOf(0, 1, 2), parts("first").knownIndices())
+        assertEquals(setOf(0), parts("second").knownIndices())
+    }
+
+    @Test fun anOldPartOutsideTheEstimateIsRememberedOnlyAtItsSource() = runBlocking {
+        val mail = PodcastMail(ConnectGroup.generate().secret)
+        val parts = PodcastCleanup(prefs, "group", "phone", listOf("a", "b"))
+        val pool = object : RoomTransport {
+            override val connected = MutableStateFlow(0)
+            override val events = MutableSharedFlow<NostrEvent>()
+            override fun receivedFrom(event: NostrEvent) = "b"
+            override fun start() {}
+            override fun close() {}
+            override fun publish(event: NostrEvent): Boolean = error("Offline")
+        }
+        val sync = PodcastSync(mail, "phone", pool, cleanup = parts)
+        sync.start(this)
+        try {
+            val old = PodcastBackup().subscription(com.opentune.data.podcasts.PodcastShow("MPSPrestore", "Show"), true, 10)
+            withTimeout(5000) {
+                pool.events.emit(mail.event(PodcastPart("phone", 5, old), 100))
+                while (!parts.pending()) kotlinx.coroutines.yield()
+            }
+            assertEquals(listOf("b"), parts.due())
+            assertEquals(setOf(5), parts.knownIndices())
+        } finally {
+            sync.stop()
         }
     }
 }
