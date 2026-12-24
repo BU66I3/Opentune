@@ -81,9 +81,13 @@ object Podcasts {
         generation++
         if (f.isFile) runCatching { json.decodeFromString(PodcastBackup.serializer(), f.readText()) }
             .onSuccess { applyBackup(it) }
-            // Unreadable isn't empty: nothing is shared this run, or the other devices' relays
-            // would lose this one's parts to a library that only looks empty.
-            .onFailure { Log.w(TAG, "the saved podcasts can't be read", it); return }
+            // Unreadable isn't empty: it's kept aside, and nothing is shared this run, or the relays'
+            // copies, which bring the library back next time, would go to one that only looks empty.
+            .onFailure {
+                Log.w(TAG, "the saved podcasts can't be read; kept aside")
+                f.renameTo(File(f.path + ".unreadable"))
+                return
+            }
         _loaded.value = true
     }
 
@@ -155,8 +159,26 @@ object Podcasts {
         val after = before.mergedWith(data)
         if (before == after) return
         applyBackup(after)
+        val old = before.progress.associateBy { it.episode.videoId }
+        for (row in after.progress) if (row != old[row.episode.videoId]) movedElsewhere[row.episode.videoId] = row.updatedAt
         save(notifySync = false)
     }
+
+    /** Episodes listened to on another device since they were here, and when: see [placeFromElsewhere]. */
+    private val movedElsewhere = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Where another device has got to in [videoId], if that's newer than its place here: an episode
+     * left paused in the player carries on from there, rather than from (and as) the older place.
+     * Said once.
+     */
+    internal fun placeFromElsewhere(videoId: String): Long? {
+        val at = movedElsewhere.remove(videoId) ?: return null
+        return resumeAt(videoId)?.takeIf { _progress.value[videoId]?.updatedAt == at }
+    }
+
+    /** The listener picked a place in [videoId] here: another device's no longer matters. */
+    internal fun placePicked(videoId: String) { movedElsewhere.remove(videoId) }
 
     private fun applyBackup(saved: PodcastBackup) {
         followedAt = saved.followedAt

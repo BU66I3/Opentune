@@ -566,6 +566,16 @@ class PodcastSyncTest {
         }
     }
 
+    // A feed's address may be private: unfollowed, it goes from the episodes shared too.
+    @Test fun episodesOfAnUnfollowedFeedAreNotShared() {
+        val fromFeed = played.copy(episode = PodcastEpisode(PodcastFeeds.episodeId("https://example.org/a.mp3"), "Paid", show.title, showBrowseId = show.browseId))
+        val library = followed.copy(progress = listOf(played, fromFeed))
+        assertEquals(2, PodcastMail.parts("phone", library).sumOf { it.data.progress.size })
+        val left = library.subscription(show, false, 200)
+        assertEquals(listOf(played), PodcastMail.parts("phone", left).flatMap { it.data.progress })
+        assertFalse(PodcastMail.parts("phone", left).toString().contains(show.browseId))
+    }
+
     // Reconnecting, or starting the app, sends a relay only what it doesn't hold.
     @Test fun whatARelayReplaysIsNotSentToItAgain() = runBlocking {
         val library = followed.copy(progress = listOf(played))
@@ -588,6 +598,7 @@ class PodcastSyncTest {
     // The library is read after the opening: until then it looks empty, and mustn't empty the relays.
     @Test fun nothingIsSentOrMergedBeforeTheLibraryIsRead() = runBlocking {
         val library = followed.copy(progress = listOf(played))
+        val from = PodcastBackup().subscription(PodcastShow("MPSPother", "Another"), true, 70)
         val read = kotlinx.coroutines.CompletableDeferred<Unit>()
         val merged = Channel<PodcastBackup>(Channel.UNLIMITED)
         val pool = Relays("a")
@@ -597,12 +608,16 @@ class PodcastSyncTest {
         try {
             withTimeout(5000) {
                 PodcastMail.parts("phone", library).let { pool.connect("a" to it[0], "a" to it[1]) }
-                pool.events.emit(mail.event(PodcastPart("other", 0, followed), 60))
+                // From two relays, read once; the pool's own events, where one can be lost, aren't needed.
+                val event = mail.event(PodcastPart("other", 0, from), 60)
+                repeat(2) { pool.links.emit(RelayLink.Stored("a", event)) }
                 pool.quiet()
                 assertTrue(merged.tryReceive().isFailure)
                 read.complete(Unit)
-                // What came meanwhile is merged then, and the parts held already are left alone.
-                assertEquals(followed, merged.receive())
+                // What came meanwhile is merged then, and the parts held already are left alone. This
+                // device's own come too: a library that was lost is back with them.
+                val parts = PodcastMail.parts("phone", library).map { it.data }
+                assertEquals(parts + from, List(3) { merged.receive() })
                 pool.quiet()
             }
         } finally {

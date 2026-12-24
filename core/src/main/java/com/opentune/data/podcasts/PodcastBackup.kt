@@ -31,6 +31,14 @@ data class PodcastBackup internal constructor(
         )
     }
 
+    /**
+     * The rows other devices get: not the ones only queued, nor those of a feed since unfollowed,
+     * as they hold its address, which may be private.
+     */
+    internal fun sharedProgress(): List<Podcasts.Progress> = progress.filter { row ->
+        row.hasProgress && row.episode.showBrowseId?.let { PodcastFeeds.isFeedEpisode(row.episode.videoId) && digest(it) in removedAt } != true
+    }
+
     /** An explicit import is a new follow, even when an earlier unfollow is newer than the file. */
     internal fun asImport(local: PodcastBackup, now: Long): PodcastBackup = copy(
         followedAt = shows.associate { show ->

@@ -78,7 +78,7 @@ internal class PodcastMail(secret: ByteArray) {
             data.removedAt.toSortedMap().toList().chunked(200).forEach { chunk ->
                 addRows(chunk) { PodcastBackup(removedAt = it.toMap()) }
             }
-            data.progress.filter { it.hasProgress }.sortedBy { it.episode.videoId }.chunked(40).forEach { chunk ->
+            data.sharedProgress().sortedBy { it.episode.videoId }.chunked(40).forEach { chunk ->
                 addRows(chunk) { PodcastBackup(progress = it) }
             }
         }

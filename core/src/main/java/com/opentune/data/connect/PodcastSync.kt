@@ -86,7 +86,7 @@ internal class PodcastSync(
     fun start(scope: CoroutineScope) {
         val known = transport.links
         // Listen before the pool starts so an immediate replay cannot be missed.
-        jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        if (known == null) jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
                 // This device's own parts as they were sent: even one that wouldn't check out
                 // now (dated ahead) may hold a private feed address.
@@ -95,14 +95,15 @@ internal class PodcastSync(
                 if (part.device != myId) {
                     // Empty replacement parts clear relay storage, never the listener's library.
                     if (part.data != PodcastBackup()) incoming.trySend(part.data.checkedShared())
-                } else if (known == null) {
+                } else {
                     // From one of the relays, it can't be said which: none is taken to hold more than this.
                     replayed(null, part, event)
                 }
             }
         }
         if (known != null) jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            // Every relay replays its own copy, each opened once.
+            // Every relay sends its own copy of each part, opened and merged once. Read here rather
+            // than from [RoomTransport.events], where one lost in a busy replay is lost from them all.
             val opened = object : LinkedHashMap<String, PodcastPart?>() {
                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PodcastPart?>?) = size > 512
             }
@@ -111,8 +112,13 @@ internal class PodcastSync(
                     is RelayLink.Opened -> links.update { it + (link.url to Link(epochs.incrementAndGet(), caught = false)) }
                     is RelayLink.Stored -> {
                         val id = link.event.id
-                        val own = if (id in opened) opened[id] else
-                            mail.open(link.event, checked = false)?.takeIf { it.device == myId }.also { opened[id] = it }
+                        val own = if (id in opened) opened[id] else mail.open(link.event, checked = false).let { part ->
+                            currentCoroutineContext().ensureActive()
+                            // This device's own too: merged by date they change nothing, unless the library
+                            // here was lost. Empty ones clear relay storage, never the listener's library.
+                            if (part != null && part.data != PodcastBackup()) incoming.trySend(part.data.checkedShared())
+                            part?.takeIf { it.device == myId }.also { opened[id] = it }
+                        }
                         currentCoroutineContext().ensureActive()
                         if (own != null) replayed(link.url, own, link.event)
                     }
@@ -224,8 +230,8 @@ internal class PodcastSync(
     /** The positions that differ between [then] and [now] as one small part (empty if none do); null if more than that changed. */
     private fun movedSince(then: PodcastBackup, now: PodcastBackup): PodcastPart? {
         if (then.shows != now.shows || then.followedAt != now.followedAt || then.removedAt != now.removedAt) return null
-        val before = then.progress.filter { it.hasProgress }.associateBy { it.episode.videoId }
-        val rows = now.progress.filter { it.hasProgress }
+        val before = then.sharedProgress().associateBy { it.episode.videoId }
+        val rows = now.sharedProgress()
         if (before.keys.any { id -> rows.none { it.episode.videoId == id } }) return null
         val moved = rows.filter { before[it.episode.videoId] != it }
         if (moved.isEmpty()) return PodcastPart(myId, RECENT, PodcastBackup())

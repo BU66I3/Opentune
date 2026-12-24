@@ -1133,7 +1133,9 @@ object Connect {
 
     private fun resumePodcastCleanup() {
         val queue = podcastErasure ?: return
-        if (!_enabled.value || connection == null) return
+        if (connection == null) return
+        // With Connect off, sharing can still be turned off, and what was shared is erased.
+        if (!_enabled.value && _syncPodcasts.value) return
         // Recover a disabled share left by a build predating the sealed cleanup queue.
         val group = _group.value
         if (group != null) {

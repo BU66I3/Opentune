@@ -1092,6 +1092,7 @@ class PlaybackService : MediaLibraryService() {
         // A saved queue with no songs in it has no index to start at.
         if (items.isEmpty()) return
         player.setMediaItems(items, saved.index.coerceIn(items.indices), saved.positionMs.coerceAtLeast(0))
+        restoredEpisode = items[saved.index.coerceIn(items.indices)].mediaId
         player.shuffleModeEnabled = saved.shuffle
         player.repeatMode = saved.repeat
     }
@@ -1837,6 +1838,13 @@ class PlaybackService : MediaLibraryService() {
             pausedForOthersAt = if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS) SystemClock.elapsedRealtime() else 0L
             // Paused in a stall to buffer: not playing already, so no change of that says it stopped.
             if (!playWhenReady) mediaSession?.player?.takeIf { it.playbackState == Player.STATE_BUFFERING }?.let(::saveEpisodePosition)
+            else mediaSession?.player?.let(::catchUpEpisode)
+        }
+
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
+            restoredEpisode = null
+            newPosition.mediaItem?.mediaId?.let(Podcasts::placePicked)
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -2222,6 +2230,22 @@ class PlaybackService : MediaLibraryService() {
                 if (at != from + k) player.moveMediaItem(at, from + k)
             }
         }
+    }
+
+    /** The item the queue was restored to as the app started, until it's played or moved. */
+    private var restoredEpisode: String? = null
+
+    /**
+     * An episode paused here and listened to on another device since carries on from there. Played
+     * on from the old place, that would be saved as the newest, and the other place lost on both.
+     * One restored with the queue goes by the place kept, which may have moved before the app closed.
+     */
+    private fun catchUpEpisode(player: Player) {
+        val id = player.currentMediaItem?.mediaId ?: return
+        val restored = restoredEpisode == id
+        restoredEpisode = null
+        val at = Podcasts.placeFromElsewhere(id) ?: (if (restored) Podcasts.resumeAt(id) else null) ?: return
+        if (kotlin.math.abs(at - player.currentPosition) > RESUME_SLACK_MS) player.seekTo(at)
     }
 
     /** Keeps a podcast episode's place, or that of anything as long as one, so it resumes there. */

@@ -231,4 +231,41 @@ class PodcastRestoreTest {
         Podcasts.savePosition(ep.videoId, 0, 600_000)
         assertTrue(Podcasts.progress.value.getValue(ep.videoId).finished)
     }
+
+    // An episode paused here and listened to elsewhere since: said once, and not after a place picked here.
+    @Test fun aPlaceReachedOnAnotherDeviceIsSaidUntilOneIsPickedHere() {
+        fresh()
+        val episode = PodcastEpisode("elsewhere", "Story", "Show")
+        Podcasts.starting(episode)
+        Podcasts.savePosition(episode.videoId, 600_000, 3_600_000)
+        assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))
+        fun heardElsewhere(at: Long) = Podcasts.mergeShared(PodcastBackup(progress = listOf(
+            Podcasts.progress.value.getValue(episode.videoId).let { it.copy(positionMs = at, updatedAt = it.updatedAt + 1000) },
+        )))
+        heardElsewhere(2_400_000)
+        assertEquals(2_400_000L, Podcasts.placeFromElsewhere(episode.videoId))
+        assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))
+        heardElsewhere(2_500_000)
+        Podcasts.placePicked(episode.videoId)
+        assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))
+        heardElsewhere(2_600_000)
+        Podcasts.savePosition(episode.videoId, 700_000, 3_600_000)
+        assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))
+    }
+
+    @Test fun aLibraryThatCantBeReadIsKeptAsideAndNotTakenForAnEmptyOne() {
+        fresh()
+        assertTrue(Podcasts.loaded.value)
+        Podcasts.reset()
+        val file = File(context.filesDir, "podcasts.json")
+        val aside = File(context.filesDir, "podcasts.json.unreadable")
+        try {
+            file.writeText("{\"shows\": [")
+            Podcasts.init(context)
+            assertFalse(Podcasts.loaded.value)
+            assertEquals("{\"shows\": [", aside.readText())
+        } finally {
+            aside.delete()
+        }
+    }
 }

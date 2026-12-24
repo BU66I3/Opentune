@@ -75,7 +75,7 @@ internal class PodcastCleanup(
 
     /** Sharing starts again: erasing what it sends isn't held up by a wait from before. */
     fun forgetWaits(urls: List<String> = relays) = prefs.edit {
-        for (url in urls) for (key in listOf("wait_", "retry_", "refused_")) remove(prefix + key + url)
+        for (url in urls) for (key in listOf("wait_", "retry_", "refused_", "since_")) remove(prefix + key + url)
     }
 
     fun due(now: Long = clock()) = relays.filter {
@@ -89,14 +89,16 @@ internal class PodcastCleanup(
         val previous = prefs.getLong(prefix + "wait_" + url, 30_000L)
         val wait = if (permanent) 86_400_000L else minOf(previous * 2, 3_600_000L)
         val refused = prefs.getInt(prefix + "refused_" + url, 0) + if (permanent) 1 else 0
-        // A relay that won't have this device a week running isn't asked for ever, nor is a former
-        // group's key kept for it.
-        if (refused >= GIVE_UP_AFTER) return synchronized(prefs) {
+        val since = prefs.getLong(prefix + "since_" + url, clock())
+        // A relay that won't have this device a week running, or hasn't been there for a month,
+        // isn't asked for ever, nor is a former group's key kept for it.
+        if (refused >= GIVE_UP_AFTER || clock() - since >= GONE_MS) return synchronized(prefs) {
             prefs.edit { remove(prefix + url) }
             forgetWaits(listOf(url))
         }
         prefs.edit {
             putInt(prefix + "refused_" + url, refused)
+            putLong(prefix + "since_" + url, since)
             putLong(prefix + "wait_" + url, wait)
             putLong(prefix + "retry_" + url, clock() + wait)
         }
@@ -126,6 +128,7 @@ internal class PodcastCleanup(
                                 remove(prefix + "wait_" + url)
                                 remove(prefix + "retry_" + url)
                                 remove(prefix + "refused_" + url)
+                                remove(prefix + "since_" + url)
                             }
                             if (date > lastDate) lastDate = date
                         }
@@ -146,6 +149,8 @@ internal class PodcastCleanup(
     companion object {
         /** Refusals in a row, a day apart, after which a relay is left alone. */
         const val GIVE_UP_AFTER = 7
+        /** How long a relay may go without an answer before it's taken to be gone. */
+        const val GONE_MS = 30 * 86_400_000L
     }
 }
 
@@ -195,7 +200,13 @@ internal class PodcastCleanupQueue(
 
     @Synchronized fun forget(tag: String) {
         held.remove(tag)
-        prefs.edit { remove(prefix + tag) }
+        prefs.edit { remove(prefix + tag); remove(UNOPENED + tag) }
+    }
+
+    /** The sealed key of [tag] wouldn't open. A keystore can be busy or locked a while; one that never opens it has lost the key. */
+    private fun unopened(tag: String) {
+        val times = prefs.getInt(UNOPENED + tag, 0) + 1
+        if (times >= UNOPENED_MOST) forget(tag) else prefs.edit { putInt(UNOPENED + tag, times) }
     }
 
     fun pending() = prefs.all.keys.filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }.toSet() + held.keys
@@ -215,8 +226,11 @@ internal class PodcastCleanupQueue(
                 if (due.isEmpty()) continue
                 val group = held[tag] ?: prefs.getString(prefix + tag, null)?.let {
                     runCatching { ConnectGroup.parse(sealer.open(it)) }.getOrNull()
-                } ?: continue
-                if (group.tag != tag) continue
+                }
+                if (group?.tag != tag) {
+                    unopened(tag)
+                    continue
+                }
                 val pool = open(due)
                 try {
                     pool.start()
@@ -232,5 +246,11 @@ internal class PodcastCleanupQueue(
             val wait = (next - System.currentTimeMillis()).takeIf { it > 0L } ?: 60_000L
             delay(if (held.isEmpty()) wait else minOf(wait, 60_000L))
         }
+    }
+
+    private companion object {
+        const val UNOPENED = "podcast_unopened_"
+        /** Tried a minute apart while Connect runs. */
+        const val UNOPENED_MOST = 60
     }
 }

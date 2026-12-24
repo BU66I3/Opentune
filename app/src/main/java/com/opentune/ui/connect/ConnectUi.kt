@@ -328,7 +328,8 @@ fun ConnectScreen(contentPadding: PaddingValues, joining: String?, onBack: () ->
                 { Connect.setSyncPodcasts(it) },
                 summary = "Your shows, private RSS links and where you are in each episode, on every phone where this is on. Encrypted with your devices' key before they reach the relays.",
                 icon = ImageVector.vectorResource(AppIcons.Podcasts),
-                enabled = enabled && group != null,
+                // Always to be turned off: that erases what was shared, Connect on or not.
+                enabled = syncPodcasts || (enabled && group != null),
                 disabledReason = if (!enabled) "Turn on Connect first." else "Pair a device or sync through your YouTube account first.",
             )
         }

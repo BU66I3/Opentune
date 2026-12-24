@@ -311,4 +311,26 @@ class PodcastCleanupTest {
             sync.stop()
         }
     }
+
+    @Test fun aRelayNotThereForAMonthIsTakenToBeGone() = runBlocking {
+        var now = 1000L
+        fun restored() = PodcastCleanup(prefs, "gone", "phone", listOf("a")) { now }
+        val offline = object : RoomTransport {
+            override val connected = MutableStateFlow(0)
+            override val events = MutableSharedFlow<NostrEvent>()
+            override val receipts = MutableSharedFlow<RelayReceipt>()
+            override fun start() {}
+            override fun close() {}
+            override fun publish(event: NostrEvent): Boolean = error("Offline")
+        }
+        val mail = PodcastMail(ConnectGroup.generate().secret)
+        restored().remember("a", 0, 100)
+        restored().clear(mail, offline, 20)
+        now += PodcastCleanup.GONE_MS - 1
+        restored().clear(mail, offline, 20)
+        assertTrue(restored().pending())
+        now = restored().nextAttempt()!!
+        restored().clear(mail, offline, 20)
+        assertFalse(restored().pending())
+    }
 }
