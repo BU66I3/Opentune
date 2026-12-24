@@ -724,26 +724,29 @@ class MusicAssistantPlayer(
         // Where a skip goes on from; not known while an earlier one is on its way.
         val from = ma.queue.value.itemId.takeIf { underWay().none { it.kind == Press.Kind.SKIP } && pendingSeek == null }
         pendingSeek = row.id?.let { PendingSeek(it, position, ma.queue.value.itemId, now + CONFIRM_MS) }
+        // Another song starts, paused or not.
+        if (mediaItemIndex != current) {
+            pendingPlay = true
+            pendingPlayUntil = now + CONFIRM_MS
+        }
         refreshLater()
         return when {
             // Paused: moved without starting it, as Music Assistant's seek would.
             mediaItemIndex == current -> {
                 // Dragged on before the last place was asked for: only the new one counts.
                 underWay().lastOrNull()?.takeIf { it.kind == Press.Kind.SEEK }?.let { last -> drop { it === last } }
-                val on = setOf(row.id, ma.queue.value.itemId)
+                // Known only with no skip on its way: a slow speaker may yet say it's on one passed through.
+                val on = from?.let { setOf(row.id, it) }
                 press(Press.Kind.SEEK) {
                     // On another song by now, that one stays where it is.
-                    if (row.id != null && ma.queue.value.itemId !in on) return@press
+                    if (row.id != null && on != null && ma.queue.value.itemId !in on) return@press
                     if (leftPlaying ?: playing) ma.seek(position) else ma.cue(position)
                 }
             }
             seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> skip(from) { ma.next() }
             seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> skip(from, moved = { row.id?.let { ma.playItem(it, position); leftPlaying = true } }) { ma.previous() }
             else -> {
-                // Picked from the queue: it starts there, paused or not.
-                pendingPlay = true
-                pendingPlayUntil = now + CONFIRM_MS
-                // It takes the place of a skip or another song still waiting.
+                // Picked from the queue. It takes the place of a skip or another song still waiting.
                 drop { it.kind != Press.Kind.PLAY_PAUSE }
                 lastPlayPause = null
                 press(Press.Kind.SKIP, needs = row.id == null) {

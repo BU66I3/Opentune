@@ -592,6 +592,19 @@ class QueueTapTest {
         assertEquals("playing", ma.state)
     }
 
+    // The speaker is slow to say what it's on: still the first song, or the one passed through.
+    @Test fun aDragAfterTwoSkipsIsKept() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
+        ma.sayMs = 700
+        ma.slow = { if (it == "player_queues/play_index") 400 else 0 }
+        player.seekTo(1, 0)
+        settle(100)
+        player.seekTo(2, 0)
+        settle(100)
+        player.seekTo(60_000)
+        waitUntil { ma.sent("player_queues/seek") == 1 }
+        assertEquals(1, ma.sent("player_queues/seek"))
+    }
+
     @Test fun playNextRightAfterNextFollowsTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
         ma.slow = { if (it == "player_queues/play_index") 500 else 0 }
         player.seekTo(1, 0)
