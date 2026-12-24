@@ -565,6 +565,43 @@ class QueueTapTest {
         assertEquals(0, ma.sent("player_queues/next"))
     }
 
+    // The first is still being answered: whether the pause came before or after it can't be told.
+    @Test fun playPausePlayEndsPlaying() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        player.pause()
+        waitUntil { ma.state == "paused" && !player.playWhenReady }
+        settle(300)
+        ma.slow = { if (it == "player_queues/play") 300 else 0 }
+        player.play()
+        player.pause()
+        player.play()
+        settle(2_000)
+        assertEquals("playing", ma.state)
+        assertEquals("${presses()} ${ma.state}", "play", presses().last())
+    }
+
+    @Test fun playStillGoesAfterANextNoLongerNeeded() = heldUp {
+        player.seekToNextMediaItem()
+        ma.extendQueue(2, 1)
+        settle(200)
+        player.pause()
+        waitUntil { ma.state == "paused" }
+        player.play()
+        graceOver()
+        waitUntil(2_000) { ma.sent("player_queues/play") == 1 }
+        assertEquals(0, ma.sent("player_queues/next"))
+        assertEquals("playing", ma.state)
+    }
+
+    @Test fun playNextRightAfterNextFollowsTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
+        ma.slow = { if (it == "player_queues/play_index") 500 else 0 }
+        player.seekTo(1, 0)
+        player.addMediaItem(2, song("x", USER))
+        waitUntil { ma.songs().size == 4 }
+        settle(500)
+        assertEquals(listOf("a", "b", "x", "c"), ma.songs())
+        assertEquals("b", ma.playing())
+    }
+
     // The first tap's command is slow to be carried out.
     @Test fun theLastSongTappedPlays() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
         var first = true

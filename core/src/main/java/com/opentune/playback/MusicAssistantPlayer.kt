@@ -115,6 +115,9 @@ class MusicAssistantPlayer(
     private var leftPlaying: Boolean? = null
     /** The last play or pause: one before it, still waiting, no longer counts. */
     private var lastPlayPause: Press? = null
+    /** A pause sent ahead of its turn, and whether it passed a press already on its way: which came first can't be said. */
+    private var pausing: Job? = null
+    private var unsure = false
     /** The songs last taken out, as the phone had them. */
     private var lastOut: List<MediaItem> = emptyList()
 
@@ -383,10 +386,8 @@ class MusicAssistantPlayer(
         }
         if (!moved && l.play) return
         refreshLater()
-        scope.launch {
-            if (!l.play) ma.pause()
-            if (moved) if (l.play) ma.seek(l.positionMs) else ma.cue(l.positionMs)
-        }
+        if (!l.play) press(Press.Kind.PLAY_PAUSE) { ma.pause(); leftPlaying = false }
+        if (moved) press(Press.Kind.SEEK) { if (l.play) ma.seek(l.positionMs) else ma.cue(l.positionMs) }
     }
 
     override fun getState(): State {
@@ -580,7 +581,9 @@ class MusicAssistantPlayer(
      */
     private fun edit(removal: Boolean = false, block: suspend () -> Unit): ListenableFuture<*> {
         edits.removeAll { !it.job.isActive }
-        val before = edits.filterNot { removal && it.removal }.map { it.job }
+        // A skip pressed before it comes first: "next" is then after another song.
+        val before = edits.filterNot { removal && it.removal }.map { it.job } +
+            underWay().filter { it.kind == Press.Kind.SKIP }.map { it.job }
         val job = scope.async {
             before.joinAll()
             if (!removal) handing?.join()
@@ -606,7 +609,11 @@ class MusicAssistantPlayer(
      */
     private fun press(kind: Press.Kind, needs: Boolean = false, block: suspend (Press) -> Unit): ListenableFuture<*> {
         val earlier = underWay()
-        if (earlier.isEmpty()) leftPlaying = null
+        if (earlier.isEmpty()) {
+            leftPlaying = null
+            unsure = false
+        }
+        val pause = pausing
         val mine = Press(kind)
         if (kind == Press.Kind.PLAY_PAUSE) lastPlayPause = mine
         val changes = if (kind == Press.Kind.SKIP) edits.map { it.job } else emptyList()
@@ -614,6 +621,7 @@ class MusicAssistantPlayer(
         val until = SystemClock.elapsedRealtime() + EDITS_WAIT_MS
         mine.job = scope.async(start = CoroutineStart.LAZY) {
             earlier.forEach { it.job.join() }
+            pause?.join()
             if (patient) changes.joinAll()
             else withTimeoutOrNull((until - SystemClock.elapsedRealtime()).coerceAtLeast(0)) { changes.joinAll() }
             if (mine.dropped) return@async
@@ -645,14 +653,15 @@ class MusicAssistantPlayer(
     private fun skip(from: String?, moved: suspend () -> Unit = {}, block: suspend () -> Unit): ListenableFuture<*> {
         val shown = pendingSeek
         return press(Press.Kind.SKIP) {
-            if (from == null || from == ma.queue.value.itemId) block()
-            else {
+            if (from == null || from == ma.queue.value.itemId) {
+                block()
+                leftPlaying = true
+            } else {
                 // Not shown there any longer: the speaker says where it is.
                 if (pendingSeek === shown) pendingSeek = null
                 moved()
                 invalidateState()
             }
-            leftPlaying = true
         }
     }
 
@@ -676,9 +685,16 @@ class MusicAssistantPlayer(
         pendingPlayUntil = SystemClock.elapsedRealtime() + CONFIRM_MS
         refreshLater()
         // At once, whatever is under way; again in its turn, after a skip that started the speaker.
-        if (!playWhenReady && underWay().isNotEmpty()) run { ma.pause() }
+        if (!playWhenReady && underWay().isNotEmpty()) {
+            pausing = scope.launch {
+                if (underWay().any { it.sending }) unsure = true
+                ma.pause()
+            }
+        }
         return press(Press.Kind.PLAY_PAUSE) {
-            if (it !== lastPlayPause || leftPlaying == playWhenReady) return@press
+            if (it !== lastPlayPause || (leftPlaying == playWhenReady && !unsure)) return@press
+            // Before it's sent: a pause may pass it on its way.
+            unsure = false
             // Told to play when a skip has started it, Music Assistant would start the song over.
             if (playWhenReady) ma.play() else ma.pause()
             leftPlaying = playWhenReady
@@ -705,8 +721,8 @@ class MusicAssistantPlayer(
         val current = currentMediaItemIndex
         val playing = willPlay()
         val now = SystemClock.elapsedRealtime()
-        // Where a skip goes on from; not known while an earlier press is on its way.
-        val from = ma.queue.value.itemId.takeIf { underWay().isEmpty() && pendingSeek == null }
+        // Where a skip goes on from; not known while an earlier one is on its way.
+        val from = ma.queue.value.itemId.takeIf { underWay().none { it.kind == Press.Kind.SKIP } && pendingSeek == null }
         pendingSeek = row.id?.let { PendingSeek(it, position, ma.queue.value.itemId, now + CONFIRM_MS) }
         refreshLater()
         return when {
@@ -714,16 +730,22 @@ class MusicAssistantPlayer(
             mediaItemIndex == current -> {
                 // Dragged on before the last place was asked for: only the new one counts.
                 underWay().lastOrNull()?.takeIf { it.kind == Press.Kind.SEEK }?.let { last -> drop { it === last } }
-                press(Press.Kind.SEEK) { if (leftPlaying ?: playing) ma.seek(position) else ma.cue(position) }
+                val on = setOf(row.id, ma.queue.value.itemId)
+                press(Press.Kind.SEEK) {
+                    // On another song by now, that one stays where it is.
+                    if (row.id != null && ma.queue.value.itemId !in on) return@press
+                    if (leftPlaying ?: playing) ma.seek(position) else ma.cue(position)
+                }
             }
             seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> skip(from) { ma.next() }
-            seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> skip(from, moved = { row.id?.let { ma.playItem(it, position) } }) { ma.previous() }
+            seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> skip(from, moved = { row.id?.let { ma.playItem(it, position); leftPlaying = true } }) { ma.previous() }
             else -> {
                 // Picked from the queue: it starts there, paused or not.
                 pendingPlay = true
                 pendingPlayUntil = now + CONFIRM_MS
                 // It takes the place of a skip or another song still waiting.
                 drop { it.kind != Press.Kind.PLAY_PAUSE }
+                lastPlayPause = null
                 press(Press.Kind.SKIP, needs = row.id == null) {
                     idOf(row)?.let { ma.playItem(it, position); leftPlaying = true } ?: Log.w(TAG, "the song picked isn't in the speaker's queue")
                 }
