@@ -37,6 +37,7 @@ internal class PodcastCleanup(
 
     private fun indices(url: String) = prefs.getStringSet(prefix + url, emptySet()).orEmpty()
     fun knownIndices() = relays.flatMap { indices(it) }.mapNotNull { it.toIntOrNull() }.toSet()
+    fun holds(url: String) = indices(url).isNotEmpty()
     fun pending() = relays.any { indices(it).isNotEmpty() }
 
     /** New opt-ins have no earlier uploads. Upgrades estimate once, even after a recent write. */

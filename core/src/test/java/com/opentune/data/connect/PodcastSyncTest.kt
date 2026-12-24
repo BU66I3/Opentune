@@ -666,7 +666,7 @@ class PodcastSyncTest {
         val parts = PodcastMail.parts("phone", whole)
         val pool = Relays("slow")
         val sync = PodcastSync(mail, "phone", pool, changes, { library.value },
-            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20)
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20, heldAt = { it == "slow" })
         sync.start(this)
         try {
             withTimeout(5000) {
@@ -723,7 +723,7 @@ class PodcastSyncTest {
         val whole = followed.copy(progress = listOf(played))
         val pool = Relays("empty", "slow")
         val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
-            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20)
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20, heldAt = { it == "slow" })
         sync.start(this)
         try {
             withTimeout(5000) {
@@ -733,7 +733,7 @@ class PodcastSyncTest {
                 pool.links.emit(RelayLink.CaughtUp("empty"))
                 pool.quiet(60)
                 PodcastMail.parts("tablet", whole).forEach { pool.links.emit(RelayLink.Stored("empty", mail.event(it, 50))) }
-                pool.quiet(60)
+                delay(60)
                 PodcastMail.parts("phone", whole).forEach { pool.links.emit(RelayLink.Stored("slow", mail.event(it, 50))) }
                 delay(60)
                 pool.links.emit(RelayLink.CaughtUp("slow"))
@@ -748,21 +748,28 @@ class PodcastSyncTest {
         }
     }
 
-    // One that never says it's done is given up on in the end.
+    // Nothing of this device's is there to lose: one that never says it's done isn't waited for long,
+    // nor again on each connection.
     @Test fun aRelayNeverDoneStillGetsWhatANewDeviceShares() = runBlocking {
         val library = MutableStateFlow(PodcastBackup())
         val changes = MutableStateFlow(0L)
+        val held = mutableSetOf<String>()
         val pool = Relays("a")
         val sync = PodcastSync(mail, "phone", pool, changes, { library.value }, {}, interval = 5, pace = 0,
-            replayWaitMs = 20, lostWaitMs = 60)
+            replayWaitMs = 20, heldAt = { it in held })
         sync.start(this)
         try {
             withTimeout(5000) {
                 pool.connected.value = 1
                 pool.links.emit(RelayLink.Opened("a"))
-                delay(100)
+                delay(60)
                 library.value = followed
                 changes.value++
+                assertEquals(followed, pool.sent.receive().third)
+                // Taken there, then a new connection.
+                delay(60)
+                held += "a"
+                pool.links.emit(RelayLink.Opened("a"))
                 assertEquals(followed, pool.sent.receive().third)
             }
         } finally {

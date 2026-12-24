@@ -56,8 +56,8 @@ internal class PodcastSync(
     private val receiptTimeoutMs: Long = 10_000L,
     /** How long a relay has to replay what it holds before it's sent to regardless. */
     private val replayWaitMs: Long = 10_000L,
-    /** The same with the library lost here (see [lost]): longer, though some relays never say they're done. */
-    private val lostWaitMs: Long = 5 * 60_000L,
+    /** Whether a relay may hold parts of this device's, from before too. */
+    private val heldAt: (String) -> Boolean = { cleanup?.holds(it) == true },
     /**
      * Returns once the library has been read. What arrives before then waits, and nothing is sent:
      * a library not read yet looks empty, and would empty this device's parts on every relay.
@@ -95,7 +95,7 @@ internal class PodcastSync(
      * or one whose library was lost. What the relays have yet to send back may be all that's left of it.
      */
     @Volatile private var lost = false
-    /** Relays that have sent back all they held since. */
+    /** Relays that have sent back all they held since, or had nothing of this device's. */
     private val recovered = ConcurrentHashMap.newKeySet<String>()
 
     private fun receive(part: PodcastPart) {
@@ -113,7 +113,7 @@ internal class PodcastSync(
             // Back from the relays after the library here was lost, or a show another device
             // unfollowed, whose address may be private (its episodes hold it too, followed here or
             // not): the parts on the relays follow.
-            if (after != before && (own || after.lacksSharedOf(before))) remade.update { it + 1 }
+            if (after != before && (own || (lost && PodcastMail.parts(myId, before).isEmpty()) || after.lacksSharedOf(before))) remade.update { it + 1 }
             merged.update { it + 1 }
         }
     }
@@ -310,13 +310,16 @@ internal class PodcastSync(
 
     /** Keeps the relay [url] up to date for as long as this connection to it lasts. */
     private suspend fun serve(url: String) {
-        if (lost && url !in recovered) {
-            // Sent before a slow relay is done, a lost library's parts would replace the good ones there.
-            withTimeoutOrNull(lostWaitMs) { caughtUp(url); recovered += url }
+        val recovering = lost && url !in recovered
+        // Sent before a slow relay is done, a lost library's parts would replace the good ones there,
+        // maybe the last: however long that takes.
+        if (recovering && heldAt(url)) caughtUp(url) else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
+        if (recovering) {
             // Another device's copy may have come first, and left this one's own nothing to change:
             // the parts made while there was none are no good now.
             remade.update { it + 1 }
-        } else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
+            recovered += url
+        }
         val waits = retries.getOrPut(url) { ConcurrentHashMap() }
         waits.values.removeAll { it.unanswered }
         var refreshed = Long.MIN_VALUE
