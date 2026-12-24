@@ -113,10 +113,12 @@ internal class PodcastSync(
             // Back from the relays after the library here was lost, or a show another device
             // unfollowed, whose address may be private (its episodes hold it too, followed here or
             // not): the parts on the relays follow.
-            if (after != before && (own || (lost && PodcastMail.parts(myId, before).isEmpty()) || after.lacksSharedOf(before))) remade.update { it + 1 }
+            if (after != before && (own || (lost && before.nothingShared()) || after.lacksSharedOf(before))) remade.update { it + 1 }
             merged.update { it + 1 }
         }
     }
+
+    private fun PodcastBackup.nothingShared() = shows.isEmpty() && removedAt.isEmpty() && sharedProgress().isEmpty()
 
     /** Whether a show [before] had, or an episode it shared, is one of an unfollow now. Rows past the cap on history don't count. */
     private fun PodcastBackup.lacksSharedOf(before: PodcastBackup): Boolean {
@@ -189,7 +191,7 @@ internal class PodcastSync(
             ready()
             // Parts noted while the library was read (see [ready]) count too.
             published.update { it + cleanup?.knownIndices().orEmpty() }
-            lost = PodcastMail.parts(myId, snapshot()).isEmpty()
+            lost = snapshot().nothingShared()
             launch { mergeAll() }
             serveAll()
         }
@@ -311,9 +313,10 @@ internal class PodcastSync(
     /** Keeps the relay [url] up to date for as long as this connection to it lasts. */
     private suspend fun serve(url: String) {
         val recovering = lost && url !in recovered
+        withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
         // Sent before a slow relay is done, a lost library's parts would replace the good ones there,
-        // maybe the last: however long that takes.
-        if (recovering && heldAt(url)) caughtUp(url) else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
+        // maybe the last: however long that takes. Known from before, or by what it has sent back so far.
+        if (recovering && heldAt(url)) caughtUp(url)
         if (recovering) {
             // Another device's copy may have come first, and left this one's own nothing to change:
             // the parts made while there was none are no good now.

@@ -664,15 +664,17 @@ class PodcastSyncTest {
         val changes = MutableStateFlow(0L)
         val whole = followed.copy(progress = listOf(played))
         val parts = PodcastMail.parts("phone", whole)
+        val held = mutableSetOf<String>()
         val pool = Relays("slow")
         val sync = PodcastSync(mail, "phone", pool, changes, { library.value },
-            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20, heldAt = { it == "slow" })
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20, heldAt = { it in held })
         sync.start(this)
         try {
             withTimeout(5000) {
                 pool.connected.value = 1
                 pool.links.emit(RelayLink.Opened("slow"))
                 pool.links.emit(RelayLink.Stored("slow", mail.event(parts[0], 50)))
+                held += "slow"
                 pool.quiet(100)
                 changes.value++
                 pool.quiet(60)
