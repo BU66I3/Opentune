@@ -174,10 +174,12 @@ object Podcasts {
      */
     internal fun placeFromElsewhere(videoId: String): Long? {
         val at = movedElsewhere.remove(videoId) ?: return null
-        val row = _progress.value[videoId]?.takeIf { it.updatedAt == at } ?: return null
-        // Taken back to its start there: from the start here too.
-        return resumeAt(videoId) ?: row.positionMs.takeIf { !row.finished && it in 1 until RESUME_MIN_MS }
+        return if (_progress.value[videoId]?.updatedAt == at) placeKept(videoId) else null
     }
+
+    /** Where [videoId] was left, its first moments too (taken back to its start, maybe on another device); null if finished or not begun. */
+    internal fun placeKept(videoId: String): Long? =
+        resumeAt(videoId) ?: _progress.value[videoId]?.takeIf { !it.finished && it.positionMs in 1 until RESUME_MIN_MS }?.positionMs
 
     /** The listener picked a place in [videoId] here: another device's no longer matters. */
     internal fun placePicked(videoId: String) { movedElsewhere.remove(videoId) }

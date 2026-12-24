@@ -2251,7 +2251,7 @@ class PlaybackService : MediaLibraryService() {
         val id = player.currentMediaItem?.mediaId ?: return
         val restored = restoredEpisode == id
         restoredEpisode = null
-        val at = Podcasts.placeFromElsewhere(id) ?: (if (restored) Podcasts.resumeAt(id) else null) ?: return
+        val at = Podcasts.placeFromElsewhere(id) ?: (if (restored) Podcasts.placeKept(id) else null) ?: return
         if (kotlin.math.abs(at - player.currentPosition) > RESUME_SLACK_MS) player.seekTo(at)
     }
 

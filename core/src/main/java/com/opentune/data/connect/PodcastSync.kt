@@ -56,6 +56,8 @@ internal class PodcastSync(
     private val receiptTimeoutMs: Long = 10_000L,
     /** How long a relay has to replay what it holds before it's sent to regardless. */
     private val replayWaitMs: Long = 10_000L,
+    /** The same with the library lost here (see [lost]): longer, though some relays never say they're done. */
+    private val lostWaitMs: Long = 5 * 60_000L,
     /**
      * Returns once the library has been read. What arrives before then waits, and nothing is sent:
      * a library not read yet looks empty, and would empty this device's parts on every relay.
@@ -82,35 +84,36 @@ internal class PodcastSync(
 
     /** Other devices' parts, merged off the pool's event buffer (a full one drops events for every listener). */
     private val incoming = Channel<Incoming>(Channel.UNLIMITED)
-    /** [own]: this device's, from before. [replay]: from a relay still sending back what it holds. */
-    private data class Incoming(val data: PodcastBackup, val own: Boolean, val replay: Boolean)
+    /** [own]: this device's, from before. */
+    private data class Incoming(val data: PodcastBackup, val own: Boolean)
     private val received = AtomicLong(0L)
     private val merged = MutableStateFlow(0L)
     /** Goes up when a merge changed what this device should have on the relays, with no change made here to say so. */
     private val remade = MutableStateFlow(0L)
     /**
-     * The library was empty as this sync started, without even an unfollow: a new device, or one
-     * whose library was lost. What the relays have yet to send back may be all that's left of it.
+     * The library had nothing to share as this sync started, not even an unfollow: a new device,
+     * or one whose library was lost. What the relays have yet to send back may be all that's left of it.
      */
     @Volatile private var lost = false
+    /** Relays that have sent back all they held since. */
+    private val recovered = ConcurrentHashMap.newKeySet<String>()
 
-    private fun receive(part: PodcastPart, replay: Boolean) {
+    private fun receive(part: PodcastPart) {
         // Empty replacement parts clear relay storage, never the listener's library.
         if (part.data == PodcastBackup()) return
         received.incrementAndGet()
-        incoming.trySend(Incoming(part.data.checkedShared(), part.device == myId, replay))
+        incoming.trySend(Incoming(part.data.checkedShared(), part.device == myId))
     }
 
     private suspend fun mergeAll() {
-        for ((data, own, replay) in incoming) {
+        for ((data, own) in incoming) {
             val before = snapshot()
             merge(data)
             val after = snapshot()
-            // Back from the relays after the library here was lost (another device's copy of it may
-            // come first, and leave nothing to change for this one's own), or a show another device
+            // Back from the relays after the library here was lost, or a show another device
             // unfollowed, whose address may be private (its episodes hold it too, followed here or
             // not): the parts on the relays follow.
-            if (after != before && (own || (lost && replay) || after.lacksSharedOf(before))) remade.update { it + 1 }
+            if (after != before && (own || after.lacksSharedOf(before))) remade.update { it + 1 }
             merged.update { it + 1 }
         }
     }
@@ -134,7 +137,7 @@ internal class PodcastSync(
                 val part = mail.open(event, checked = false) ?: return@collect
                 currentCoroutineContext().ensureActive()
                 if (part.device != myId) {
-                    receive(part, replay = false)
+                    receive(part)
                 } else {
                     // From one of the relays, it can't be said which: none is taken to hold more than this.
                     replayed(null, part, event)
@@ -156,7 +159,7 @@ internal class PodcastSync(
                             currentCoroutineContext().ensureActive()
                             // This device's own too: merged by date they change nothing, unless the library
                             // here was lost.
-                            part?.let { receive(it, replay = links.value[link.url]?.caught != true) }
+                            part?.let(::receive)
                             part?.takeIf { it.device == myId }.also { opened[id] = it }
                         }
                         currentCoroutineContext().ensureActive()
@@ -186,7 +189,7 @@ internal class PodcastSync(
             ready()
             // Parts noted while the library was read (see [ready]) count too.
             published.update { it + cleanup?.knownIndices().orEmpty() }
-            lost = snapshot() == PodcastBackup()
+            lost = PodcastMail.parts(myId, snapshot()).isEmpty()
             launch { mergeAll() }
             serveAll()
         }
@@ -307,8 +310,13 @@ internal class PodcastSync(
 
     /** Keeps the relay [url] up to date for as long as this connection to it lasts. */
     private suspend fun serve(url: String) {
-        // Sent before a slow relay is done, an empty library's parts would replace the good ones there.
-        if (lost) caughtUp(url) else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
+        if (lost && url !in recovered) {
+            // Sent before a slow relay is done, a lost library's parts would replace the good ones there.
+            withTimeoutOrNull(lostWaitMs) { caughtUp(url); recovered += url }
+            // Another device's copy may have come first, and left this one's own nothing to change:
+            // the parts made while there was none are no good now.
+            remade.update { it + 1 }
+        } else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
         val waits = retries.getOrPut(url) { ConcurrentHashMap() }
         waits.values.removeAll { it.unanswered }
         var refreshed = Long.MIN_VALUE
