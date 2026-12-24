@@ -99,6 +99,13 @@ class QueueTapTest {
             tell("queue_updated")
             tell("queue_items_updated")
         }
+        /** Taken out and added again from Music Assistant's own app: the same song under another id. */
+        fun addAgain(name: String) {
+            val old = items.single { nameOf(it.uri) == name }
+            items.remove(old)
+            items.add(Item("again", old.uri))
+            tell("queue_items_updated")
+        }
         fun extendQueue(size: Int, playingAt: Int) {
             items.addAll((items.size until size).map { Item("extra$it", "ytmusic://track/extra$it") })
             say(items[playingAt])
@@ -193,7 +200,9 @@ class QueueTapTest {
                 "player_queues/move_item" -> {
                     synchronized(items) {
                         val at = items.indexOfFirst { it.id == args.getString("queue_item_id") }
-                        val to = at + args.getInt("pos_shift")
+                        // None is "next to play", not "where it is".
+                        val shift = args.getInt("pos_shift")
+                        val to = if (shift == 0) items.indexOf(current) + 1 else at + shift
                         if (at < 0 || at <= items.indexOf(current)) throw MaException(2, "already played/buffered")
                         if (to > items.indexOf(current) && to <= items.size) items.add(to, items.removeAt(at))
                     }
@@ -414,6 +423,112 @@ class QueueTapTest {
         assertEquals(listOf("a", "c", "b", "d"), ma.songs())
     }
 
+    @Test fun twoQuickAddsBothLandBeforeAutoplay() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to AUTOPLAY) {
+        ma.slow = { if (it == "player_queues/play_media") 150 else 0 }
+        player.addMediaItem(2, song("x", USER))
+        player.addMediaItem(3, song("y", USER))
+        waitUntil { ma.songs() == listOf("a", "b", "x", "y", "c") }
+        settle()
+        assertEquals(listOf("a", "b", "x", "y", "c"), ma.songs())
+        assertEquals(listOf("a", "b", "x", "y", "c"), returnedNames())
+    }
+
+    @Test fun draggingPastOnlyASkippedSongMovesNothingOnTheSpeaker() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, "tg:skip" to CONTEXT, "d" to CONTEXT, arrived = false,
+    ) {
+        player.moveMediaItem(2, 3)
+        waitUntil { ma.items.size == 4 && shown().size == 4 }
+        settle()
+        assertEquals(listOf("a", "b", "c", "d"), ma.songs())
+        assertEquals(0, ma.sent("player_queues/move_item"))
+    }
+
+    @Test fun severalSongsMovedAShortWayGoThatFar() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, "d" to CONTEXT, "e" to CONTEXT, arrived = false,
+    ) {
+        player.moveMediaItems(1, 3, 2)
+        waitUntil { ma.songs() == listOf("a", "d", "b", "c", "e") }
+        settle()
+        assertEquals(listOf("a", "d", "b", "c", "e"), ma.songs())
+        assertEquals(listOf("a", "d", "b", "c", "e"), returnedNames())
+    }
+
+    // A list goes to the player in chunks: the later ones land while the first songs are going over.
+    @Test fun aLongListKeepsItsOrder() {
+        val names = ('a'..'z').flatMap { a -> ('a'..'e').map { "$a$it" } }.take(120)
+        casting(*names.map { it to CONTEXT }.toTypedArray(), arrived = false) {
+            player.addMediaItems(120, listOf(song("late", CONTEXT), song("last", CONTEXT)))
+            waitUntil { ma.songs().size >= 50 && shown().size == ma.songs().size }
+            settle()
+            assertEquals(names.take(50), ma.songs())
+            assertEquals(names + "late" + "last", returnedNames())
+        }
+    }
+
+    @Test fun nextDoesNotWaitForSongsStillGoingOver() {
+        val names = ('a'..'z').map { "s$it" } + listOf("ta", "tb", "tc", "td")
+        casting(*names.map { it to CONTEXT }.toTypedArray(), arrived = false) {
+            ma.slow = { if (it == "player_queues/play_media") 3_000 else 0 }
+            waitUntil { ma.state == "playing" && shown() == listOf("sa") }
+            player.addMediaItem(1, song("x", USER))
+            player.seekToNextMediaItem()
+            waitUntil(1_500) { ma.sent("player_queues/next") > 0 }
+            assertEquals(1, ma.sent("player_queues/next"))
+            assertTrue(ma.items.size < names.size)
+        }
+    }
+
+    @Test fun aPlayedSongDraggedAheadGoesToTheSpeaker() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, start = 1, arrived = false,
+    ) {
+        player.moveMediaItem(0, 2)
+        waitUntil { ma.songs() == listOf("b", "c", "a") }
+        settle()
+        assertEquals(listOf("b", "c", "a"), ma.songs())
+        assertEquals(listOf("b", "c", "a"), returnedNames())
+    }
+
+    @Test fun aSongDraggedUpFromPastTheOnesSentGoesToTheSpeaker() {
+        val names = ('a'..'z').map { "s$it" } + ('a'..'z').map { "t$it" }
+        casting(*names.map { it to CONTEXT }.toTypedArray(), arrived = false) {
+            player.moveMediaItem(51, 2)
+            val expected = names.take(2) + "tz" + names.drop(2).take(48)
+            waitUntil { ma.songs() == expected && shown().size == 51 }
+            settle()
+            assertEquals(expected, ma.songs())
+            assertEquals(names.take(2) + "tz" + names.drop(2).dropLast(1), returnedNames())
+        }
+    }
+
+    @Test fun editsSurviveASpeakerSlowerToStartThanTheWait() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, arrived = false,
+    ) {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(MusicAssistantPlayer.HAND_OFF_GIVE_UP_MS + 1_000))
+        waitUntil { ma.songs().size == 3 && shown().size == 3 }
+        player.removeMediaItem(1)
+        waitUntil { ma.songs() == listOf("a", "c") }
+        settle()
+        assertEquals(listOf("a", "c"), returnedNames())
+    }
+
+    @Test fun aSongAddedAgainInMusicAssistantIsStillThePhones() = casting("a" to CONTEXT, "b" to USER, "c" to CONTEXT) {
+        ma.addAgain("b")
+        waitUntil { shown() == listOf("a", "c", "b") }
+        settle()
+        val back = returned().items
+        assertEquals(listOf("a", "c", "b"), back.map { it.mediaId.substringBefore('0') })
+        assertEquals(USER, back.last().queueTier)
+        assertTrue(back.last().localConfiguration != null)
+    }
+
+    @Test fun aChangedPartOfTheQueueComesBackInTheSameOrder() = casting("a" to CONTEXT, "b" to AUTOPLAY) {
+        player.replaceMediaItem(1, song("b", CONTEXT))
+        settle()
+        val phone = takeBack()
+        assertEquals(listOf("a", "b"), phone.names())
+        assertEquals(CONTEXT, phone.getMediaItemAt(1).queueTier)
+    }
+
     @Test fun insertBeforeAutoplayAndTakeEditsBack() = casting("a" to CONTEXT, "b" to USER, "c" to AUTOPLAY, "d" to AUTOPLAY) {
         player.addMediaItems(2, listOf(song("x", USER), song("y", USER)))
         val expected = listOf("a", "b", "x", "y", "c")
@@ -550,16 +665,16 @@ class QueueTapTest {
         assertEquals(listOf("q0", "q1", "q3"), ma.items.map { it.id })
     }
 
-    @Test fun missingDuplicateMakesTheAnchorAmbiguous() = casting(
+    @Test fun aMissingDuplicateIsNoAnchorButTheNextSongIs() = casting(
         "a" to CONTEXT, "b" to USER, "b" to CONTEXT, "b" to AUTOPLAY, "c" to CONTEXT, arrived = false,
     ) {
         ma.dropFirst = true
-        // Index 2 still holds a b, but it is the third copy rather than the intended second.
+        // Index 2 still holds a b, but it is the third copy rather than the intended second: which
+        // can't be told, so the song goes before the next one that's certain, not to the very end.
         player.addMediaItem(2, song("x", USER))
-        val expected = listOf("a", "b", "b", "c", "x")
+        val expected = listOf("a", "b", "b", "x", "c")
         waitUntil { ma.songs() == expected && shown() == expected }
         assertEquals(expected, ma.songs())
-        assertEquals(0, ma.sent("player_queues/move_item"))
     }
 
     @Test fun insertDuringHandoff() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, arrived = false) {

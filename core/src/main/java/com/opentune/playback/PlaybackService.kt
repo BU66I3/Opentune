@@ -1778,7 +1778,11 @@ class PlaybackService : MediaLibraryService() {
         if (local == null || current?.localConfiguration == null) return
         val phone = (0 until local.mediaItemCount).map(local::getMediaItemAt)
         if (returned != null) {
-            if (phone == returned.items) local.seekTo(returned.index, position)
+            // Items count as equal whatever their extras hold: the part of the queue they're in is there.
+            val unchanged = phone == returned.items && phone.indices.all {
+                phone[it].queueTier == returned.items[it].queueTier && phone[it].toSong().queueSource == returned.items[it].toSong().queueSource
+            }
+            if (unchanged) local.seekTo(returned.index, position)
             else local.setMediaItems(returned.items, returned.index, position)
         } else {
             // Joining an existing speaker should keep a matching local file and its queue.
