@@ -636,6 +636,53 @@ class PodcastSyncTest {
         }
     }
 
+    // Played here but never followed: its episode holds the private address all the same.
+    @Test fun anEpisodeOfAFeedUnfollowedElsewhereGoesFromThisDevicesPartsToo() = runBlocking {
+        val fromFeed = played.copy(episode = PodcastEpisode(PodcastFeeds.episodeId("https://example.org/a.mp3"), "Paid", show.title, showBrowseId = show.browseId))
+        val library = MutableStateFlow(PodcastBackup(progress = listOf(fromFeed)))
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                assertEquals(listOf(fromFeed), pool.sent.receive().third.progress)
+                val left = followed.subscription(show, false, 500)
+                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("other", 0, left), 60)))
+                assertEquals(emptyList<Podcasts.Progress>(), pool.sent.receive().third.progress)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // The library here was lost, and the relay takes its time: its parts aren't emptied meanwhile.
+    @Test fun aSlowRelaysPartsAreNotEmptiedByALostLibrary() = runBlocking {
+        val library = MutableStateFlow(PodcastBackup())
+        val changes = MutableStateFlow(0L)
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, changes, { library.value },
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connected.value = 1
+                pool.links.emit(RelayLink.Opened("a"))
+                val parts = PodcastMail.parts("phone", followed.copy(progress = listOf(played)))
+                // Known to hold something, though nothing of use: it would be emptied. The rest is still to come.
+                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("phone", 0, PodcastBackup(progress = listOf(played.copy(updatedAt = Long.MAX_VALUE)))), 40)))
+                pool.quiet(100)
+                parts.forEach { pool.links.emit(RelayLink.Stored("a", mail.event(it, 50))) }
+                pool.links.emit(RelayLink.CaughtUp("a"))
+                pool.quiet(100)
+                assertEquals(followed.shows, library.value.shows)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
     @Test fun aDuplicateIsAPartTheRelayHas() = runBlocking {
         val pool = Relays("a") { _, _ -> Refusal.Duplicate }
         val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { followed }, {}, interval = 5, pace = 0, elapsedMs = { System.nanoTime() / 1_000 })

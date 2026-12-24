@@ -289,7 +289,7 @@ class PlaybackService : MediaLibraryService() {
         val index = player.currentMediaItemIndex
         val position = player.currentPosition
         val playing = player.isPlaying
-        player.replaceMediaItem(index, item.buildUpon().setUri(uri).setMimeType(null).build())
+        player.swapStream(index, item.buildUpon().setUri(uri).setMimeType(null).build())
         if (position > 0) player.seekTo(index, position)
         if (playing) player.play()
         if (on) stepUpVideo(id)
@@ -308,7 +308,7 @@ class PlaybackService : MediaLibraryService() {
             val position = player.currentPosition
             val playing = player.isPlaying
             StreamResolver.clearVideoRefusal(id)
-            player.replaceMediaItem(index, item.buildUpon().setUri(videoStreamUri(id, height = chosen)).build())
+            player.swapStream(index, item.buildUpon().setUri(videoStreamUri(id, height = chosen)).build())
             if (position > 0) player.seekTo(index, position)
             if (playing) player.play()
         }
@@ -373,7 +373,7 @@ class PlaybackService : MediaLibraryService() {
         val position = player.currentPosition
         val playing = player.isPlaying
         StreamResolver.clearVideoRefusal(id)
-        player.replaceMediaItem(index, item.buildUpon().setUri(videoStreamUri(id, height = videoHeightFor(id))).build())
+        player.swapStream(index, item.buildUpon().setUri(videoStreamUri(id, height = videoHeightFor(id))).build())
         if (position > 0) player.seekTo(index, position)
         if (playing) player.play()
     }
@@ -915,7 +915,7 @@ class PlaybackService : MediaLibraryService() {
                 swappingTo = id
                 launch { delay(4_000); if (swappingTo == id) swappingTo = null }
                 StreamResolver.clearVideoRefusal(id)
-                player.replaceMediaItem(index, item.buildUpon().setUri(videoStreamUri(id, height = height)).build())
+                player.swapStream(index, item.buildUpon().setUri(videoStreamUri(id, height = height)).build())
                 if (position > 0) player.seekTo(index, position)
                 player.prepare()
                 if (playing) player.play()
@@ -1775,6 +1775,8 @@ class PlaybackService : MediaLibraryService() {
             .filter { local.getMediaItemAt(it).mediaId == current.mediaId }
             .minByOrNull { kotlin.math.abs(it - local.currentMediaItemIndex) }
         if (here != null) {
+            // A speaker that never got going has no place to give.
+            if (position <= 0) keepPlace(current.mediaId)
             local.seekTo(here, position)
         } else {
             val playable = songs.filter { it.localConfiguration != null }
@@ -1929,8 +1931,10 @@ class PlaybackService : MediaLibraryService() {
             }
             // Started at the place just looked up, or at one asked for (handed over from another
             // device): either way it stands.
-            restoredEpisode = null
-            mediaItem?.mediaId?.let(Podcasts::placePicked)
+            if (mediaItem?.mediaId != keepingPlace) {
+                restoredEpisode = null
+                mediaItem?.mediaId?.let(Podcasts::placePicked)
+            }
             // The same song on a better stream is not a new listen.
             if (mediaItem != null && (mediaItem.mediaId == swappingTo || mediaItem.mediaId == healingVideoTo)) {
                 if (mediaItem.mediaId == swappingTo) swappingTo = null
@@ -2253,17 +2257,37 @@ class PlaybackService : MediaLibraryService() {
     /**
      * The listener moved within an episode: that's its place now, kept at once if it's paused, as
      * nothing else would before it's played. The app's own seeks to where it already was (the
-     * output built again) pick nothing.
+     * output built again, its stream swapped) pick nothing.
      */
     private fun episodeMoved(from: Player.PositionInfo, to: Player.PositionInfo) {
         val id = to.mediaItem?.mediaId ?: return
+        if (id == keepingPlace) return
         if (from.mediaItem?.mediaId == id && kotlin.math.abs(to.positionMs - from.positionMs) < SAME_PLACE_MS) return
         restoredEpisode = null
         Podcasts.placePicked(id)
         val player = mediaSession?.player ?: return
         if (!player.playWhenReady && from.mediaItem?.mediaId == id && Podcasts.isEpisode(id)) {
-            Podcasts.savePosition(id, to.positionMs, player.duration.takeIf { it > 0 } ?: 0L)
+            // The very start too: 0 would be taken for nothing heard yet.
+            Podcasts.savePosition(id, to.positionMs.coerceAtLeast(1), player.duration.takeIf { it > 0 } ?: 0L)
         }
+    }
+
+    /** The item whose seeks and transitions are the app's own for now (see [keepPlace]). */
+    private var keepingPlace: String? = null
+
+    /**
+     * What happens to [id] until this turn of the main thread is over is the app's doing, not a
+     * place the listener picked. The player tells of it within that turn, though maybe not at once.
+     */
+    private fun keepPlace(id: String) {
+        keepingPlace = id
+        scope.launch(Dispatchers.Main) { keepingPlace = null }
+    }
+
+    /** Puts the item at [index] on another stream. That drops it to its start: the caller seeks it back. */
+    private fun Player.swapStream(index: Int, item: MediaItem) {
+        keepPlace(item.mediaId)
+        replaceMediaItem(index, item)
     }
 
     /** Keeps a podcast episode's place, or that of anything as long as one, so it resumes there. */
@@ -3510,7 +3534,7 @@ class PlaybackService : MediaLibraryService() {
             swappingTo = id
             // If the player updates the item in place there's no transition to clear this.
             scope.launch { delay(2_000); if (swappingTo == id) swappingTo = null }
-            player.replaceMediaItem(index, next)
+            player.swapStream(index, next)
             applyLoudness()
             if (player.currentMediaItemIndex != index || player.currentPosition < position - 1_000) player.seekTo(index, position)
             if (!awaitUpgradeReady(player, next)) {
@@ -3556,7 +3580,7 @@ class PlaybackService : MediaLibraryService() {
             player.currentMediaItem?.localConfiguration?.uri == attempted.localConfiguration?.uri) {
             swappingTo = original.mediaId
             scope.launch { delay(2_000); if (swappingTo == original.mediaId) swappingTo = null }
-            player.replaceMediaItem(index, original)
+            player.swapStream(index, original)
             player.seekTo(index, position)
             if (player.playbackState == Player.STATE_IDLE) player.prepare()
         }
@@ -3641,7 +3665,7 @@ class PlaybackService : MediaLibraryService() {
             // 3. Silent now, the main player changes streams and catches up with the bridge.
             swappingTo = id
             scope.launch { delay(4_000); if (swappingTo == id) swappingTo = null }
-            player.replaceMediaItem(index, next)
+            player.swapStream(index, next)
             applyLoudness()
             player.seekTo(index, bridge.currentPosition + BRIDGE_SEEK_LEAD_MS)
             if (!awaitUpgradeReady(player, next)) {
@@ -4691,7 +4715,7 @@ class PlaybackService : MediaLibraryService() {
             externalStreamKeyOf(stalled)?.let { ExternalStreams.failed(item.mediaId, it) }
             val index = player.currentMediaItemIndex
             swappingTo = item.mediaId
-            player.replaceMediaItem(index, item.buildUpon().setUri(fallbackUri(item.mediaId, stalled)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(fallbackUri(item.mediaId, stalled)).setMimeType(null).build())
             updateExternalStats()
             applyLoudness()
             player.seekTo(index, at)
@@ -4735,7 +4759,7 @@ class PlaybackService : MediaLibraryService() {
             val index = player.currentMediaItemIndex
             swappingTo = item.mediaId
             StreamResolver.clearVideoRefusal(item.mediaId)
-            player.replaceMediaItem(index, item.buildUpon().setUri(videoStreamUri(item.mediaId, videoStepOf(uri) + 1)).build())
+            player.swapStream(index, item.buildUpon().setUri(videoStreamUri(item.mediaId, videoStepOf(uri) + 1)).build())
             updateExternalStats()
             applyLoudness()
             player.seekTo(index, at)
@@ -4802,7 +4826,7 @@ class PlaybackService : MediaLibraryService() {
             // without recreating the download they deliberately removed.
             val index = player.currentMediaItemIndex
             val position = player.currentPosition
-            player.replaceMediaItem(index, item.buildUpon().setUri(streamUri(mediaId, upgraded = false)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(streamUri(mediaId, upgraded = false)).setMimeType(null).build())
             player.seekTo(index, position)
             player.prepare()
             return
@@ -4816,7 +4840,7 @@ class PlaybackService : MediaLibraryService() {
             com.opentune.data.download.Downloads.enqueue(this, item.toSong())
             val index = player.currentMediaItemIndex
             val position = player.currentPosition
-            player.replaceMediaItem(index, item.buildUpon().setUri(streamUri(mediaId, upgraded = false)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(streamUri(mediaId, upgraded = false)).setMimeType(null).build())
             player.seekTo(index, position)
             player.prepare()
             return
@@ -4828,7 +4852,7 @@ class PlaybackService : MediaLibraryService() {
             Log.w(TAG, "Stream for $mediaId failed (${error.errorCodeName}); playing its download")
             val index = player.currentMediaItemIndex
             val position = player.currentPosition
-            player.replaceMediaItem(index, item.buildUpon().setUri(android.net.Uri.fromFile(file)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(android.net.Uri.fromFile(file)).setMimeType(null).build())
             updateExternalStats()
             applyLoudness()
             player.seekTo(index, position)
@@ -4870,7 +4894,7 @@ class PlaybackService : MediaLibraryService() {
             val position = player.currentPosition
             swappingTo = mediaId
             StreamResolver.clearVideoRefusal(mediaId)
-            player.replaceMediaItem(index, item.buildUpon().setUri(videoStreamUri(mediaId)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(videoStreamUri(mediaId)).setMimeType(null).build())
             player.seekTo(index, position)
             player.prepare()
             PlaybackRequests.report(com.opentune.i18n.Tr.f("The video couldn't play at {0}, so it's back on Auto", "${chosenHeight}p"))
@@ -4899,7 +4923,7 @@ class PlaybackService : MediaLibraryService() {
             val index = player.currentMediaItemIndex
             val position = player.currentPosition
             swappingTo = mediaId
-            player.replaceMediaItem(index, item.buildUpon().setUri(back).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(back).setMimeType(null).build())
             updateExternalStats()
             applyLoudness()
             player.seekTo(index, position)
@@ -4943,7 +4967,7 @@ class PlaybackService : MediaLibraryService() {
             val index = player.currentMediaItemIndex
             val position = player.currentPosition
             swappingTo = mediaId
-            player.replaceMediaItem(index, item.buildUpon().setUri(fallbackUri(mediaId, uri)).setMimeType(null).build())
+            player.swapStream(index, item.buildUpon().setUri(fallbackUri(mediaId, uri)).setMimeType(null).build())
             updateExternalStats()
             applyLoudness()
             player.seekTo(index, position)
