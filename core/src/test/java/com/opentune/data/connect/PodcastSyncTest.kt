@@ -566,6 +566,91 @@ class PodcastSyncTest {
         }
     }
 
+    // Refused until logged in, then taken and echoed: nothing waits to be tried again, and a
+    // position saved while playing still goes at its own pace.
+    @Test fun aPartTakenAfterAllIsNotTriedAgain() = runBlocking {
+        var clock = 0L
+        var library = followed
+        val playing = MutableStateFlow(0L)
+        val pool = Relays("a") { _, _ -> Refusal.AuthRequired }
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library }, {}, interval = 5, pace = 0,
+            playing = playing, playingInterval = 60_000, elapsedMs = { clock })
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                pool.sent.receive()
+                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("phone", 0, followed), PodcastSync.nowSeconds() + 30)))
+                delay(30)
+                clock = 31_000
+                playing.value++
+                delay(30)
+                library = followed.copy(progress = listOf(played))
+                playing.value++
+                pool.quiet(150)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // The library here was lost: what a relay sends back is merged before anything goes to it.
+    @Test fun aLostLibraryComesBackBeforeItsPartsAreReplaced() = runBlocking {
+        val library = MutableStateFlow(PodcastBackup())
+        val whole = followed.copy(progress = listOf(played))
+        val parts = PodcastMail.parts("phone", whole)
+        val pool = Relays("a", "b")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
+            { Thread.sleep(20); library.value = library.value.mergedWith(it) }, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect("a" to parts[0], "a" to parts[1])
+                assertEquals(setOf(Triple("b", 0, parts[0].data), Triple("b", 1, parts[1].data)), List(2) { pool.sent.receive() }.toSet())
+                pool.quiet()
+                assertEquals(whole, library.value)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // Unfollowed on the other phone: this one's own part held the show, and its address, too.
+    @Test fun aShowUnfollowedElsewhereGoesFromThisDevicesPartsToo() = runBlocking {
+        val library = MutableStateFlow(followed)
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                assertEquals(followed, pool.sent.receive().third)
+                val left = followed.subscription(show, false, 500)
+                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("other", 0, left), 60)))
+                assertEquals(left, pool.sent.receive().third)
+                pool.quiet()
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    @Test fun aDuplicateIsAPartTheRelayHas() = runBlocking {
+        val pool = Relays("a") { _, _ -> Refusal.Duplicate }
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { followed }, {}, interval = 5, pace = 0, elapsedMs = { System.nanoTime() / 1_000 })
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                pool.sent.receive()
+                pool.quiet(150)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
     // A feed's address may be private: unfollowed, it goes from the episodes shared too.
     @Test fun episodesOfAnUnfollowedFeedAreNotShared() {
         val fromFeed = played.copy(episode = PodcastEpisode(PodcastFeeds.episodeId("https://example.org/a.mp3"), "Paid", show.title, showBrowseId = show.browseId))

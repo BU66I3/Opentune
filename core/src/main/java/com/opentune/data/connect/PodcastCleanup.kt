@@ -172,7 +172,9 @@ internal suspend fun RoomTransport.sendPodcastPart(
         }
         sent()
     }
-    if (ack == null) RelayReceipt(url, event.id) else ack.await()
+    if (ack == null) RelayReceipt(url, event.id)
+    // "duplicate:" says it has this very event already.
+    else ack.await()?.let { if (it.refusal == Refusal.Duplicate) it.copy(refusal = null) else it }
 }
 
 /** Use former group secrets here only to make empty replacement events. Never feed them into group discovery. */

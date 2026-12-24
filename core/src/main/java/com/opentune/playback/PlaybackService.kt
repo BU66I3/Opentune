@@ -1842,9 +1842,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            if (reason != Player.DISCONTINUITY_REASON_SEEK) return
-            restoredEpisode = null
-            newPosition.mediaItem?.mediaId?.let(Podcasts::placePicked)
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) episodeMoved(oldPosition, newPosition)
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -1929,6 +1927,10 @@ class PlaybackService : MediaLibraryService() {
                 ?: com.opentune.data.library.ResumePoints.resumeAt(id)
                 if (at != null) mediaSession?.player?.takeIf { it.currentPosition < RESUME_SLACK_MS }?.seekTo(at)
             }
+            // Started at the place just looked up, or at one asked for (handed over from another
+            // device): either way it stands.
+            restoredEpisode = null
+            mediaItem?.mediaId?.let(Podcasts::placePicked)
             // The same song on a better stream is not a new listen.
             if (mediaItem != null && (mediaItem.mediaId == swappingTo || mediaItem.mediaId == healingVideoTo)) {
                 if (mediaItem.mediaId == swappingTo) swappingTo = null
@@ -2246,6 +2248,22 @@ class PlaybackService : MediaLibraryService() {
         restoredEpisode = null
         val at = Podcasts.placeFromElsewhere(id) ?: (if (restored) Podcasts.resumeAt(id) else null) ?: return
         if (kotlin.math.abs(at - player.currentPosition) > RESUME_SLACK_MS) player.seekTo(at)
+    }
+
+    /**
+     * The listener moved within an episode: that's its place now, kept at once if it's paused, as
+     * nothing else would before it's played. The app's own seeks to where it already was (the
+     * output built again) pick nothing.
+     */
+    private fun episodeMoved(from: Player.PositionInfo, to: Player.PositionInfo) {
+        val id = to.mediaItem?.mediaId ?: return
+        if (from.mediaItem?.mediaId == id && kotlin.math.abs(to.positionMs - from.positionMs) < SAME_PLACE_MS) return
+        restoredEpisode = null
+        Podcasts.placePicked(id)
+        val player = mediaSession?.player ?: return
+        if (!player.playWhenReady && from.mediaItem?.mediaId == id && Podcasts.isEpisode(id)) {
+            Podcasts.savePosition(id, to.positionMs, player.duration.takeIf { it > 0 } ?: 0L)
+        }
     }
 
     /** Keeps a podcast episode's place, or that of anything as long as one, so it resumes there. */
@@ -5067,6 +5085,8 @@ class PlaybackService : MediaLibraryService() {
         val RADIO_RETRY_MS = longArrayOf(0L, 3_000L, 10_000L)
         /** An episode only jumps to its saved place if it hasn't got going yet. */
         const val RESUME_SLACK_MS = 5_000L
+        /** A seek shorter than this goes nowhere. */
+        const val SAME_PLACE_MS = 1_000L
         const val SEGMENT_POLL_MS = 250L
         const val SEGMENT_IDLE_POLL_MS = 1_000L
         const val SEGMENT_END_SLACK_MS = 500L
