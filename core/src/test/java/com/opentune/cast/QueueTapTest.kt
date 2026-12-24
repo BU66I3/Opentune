@@ -518,18 +518,41 @@ class QueueTapTest {
         assertEquals("n", ma.playing())
     }
 
-    @Test fun playGoesAtOnceAndPauseAfterItStands() = heldUp {
+    /** The presses that reached the speaker, in order. */
+    private fun Casting.presses() = ma.calls.map { it.substringBefore(' ').substringAfterLast('/') }
+        .filter { it in setOf("next", "previous", "pause", "play", "seek", "play_index") }
+
+    @Test fun theLastOfPlayAndPauseStands() = heldUp {
         player.pause()
         waitUntil { ma.state == "paused" }
         player.seekToNextMediaItem()
         player.play()
-        waitUntil { ma.sent("player_queues/play") == 1 }
-        assertEquals(0, ma.sent("player_queues/next"))
         player.pause()
         graceOver()
-        waitUntil(2_000) { ma.sent("player_queues/pause") == 3 }
-        val order = ma.calls.map { it.substringBefore(' ') }.filter { c -> listOf("/next", "/pause", "/play").any(c::endsWith) }
-        assertEquals(listOf("pause", "play", "pause", "next", "pause"), order.map { it.substringAfterLast('/') })
+        waitUntil(2_000) { presses().size == 4 }
+        settle(300)
+        assertEquals(listOf("pause", "pause", "next", "pause"), presses())
+    }
+
+    // Next starts the speaker: told to play as well, it would start the song over.
+    @Test fun playAfterPauseLeavesItToNext() = heldUp {
+        player.seekToNextMediaItem()
+        player.pause()
+        waitUntil { ma.state == "paused" }
+        player.play()
+        graceOver()
+        settle(500)
+        assertEquals(listOf("pause", "next"), presses())
+    }
+
+    @Test fun aDragAfterNextAndPauseStartsNothing() = heldUp {
+        player.seekToNextMediaItem()
+        player.pause()
+        player.seekTo(60_000)
+        graceOver()
+        waitUntil(2_000) { presses().size == 3 }
+        settle(300)
+        assertEquals(listOf("pause", "next", "pause"), presses())
     }
 
     @Test fun aSongPickedTakesThePlaceOfNext() = heldUp {
@@ -537,9 +560,21 @@ class QueueTapTest {
         player.seekToNextMediaItem()
         tap(2)
         ma.slow = { 0 }
-        graceOver()
-        settle()
+        waitUntil(12_000) { ma.playing() == "y" }
+        assertEquals("y", ma.playing())
         assertEquals(0, ma.sent("player_queues/next"))
+    }
+
+    // The first tap's command is slow to be carried out.
+    @Test fun theLastSongTappedPlays() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
+        var first = true
+        ma.slow = { if (it == "player_queues/play_index" && first) { first = false; 600 } else 0 }
+        player.seekTo(1, 0)
+        player.seekTo(2, 0)
+        waitUntil { ma.started.size == 2 }
+        settle(500)
+        assertEquals(listOf("b", "c"), ma.started.toList())
+        assertEquals("c", ma.playing())
     }
 
     @Test fun nextIsForgottenOnceAnotherQueueIsPicked() = heldUp {
