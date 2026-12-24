@@ -481,6 +481,62 @@ class QueueTapTest {
         }
     }
 
+    /** [test] while the songs after the first two dozen are slow to go over, and an edit waits for them. */
+    private fun heldUp(test: Casting.() -> Unit) {
+        val names = ('a'..'z').map { "s$it" } + listOf("ta", "tb", "tc", "td")
+        casting(*names.map { it to CONTEXT }.toTypedArray(), arrived = false) {
+            ma.slow = { if (it == "player_queues/play_media") 9_000 else 0 }
+            waitUntil { ma.state == "playing" && shown() == listOf("sa") }
+            player.addMediaItem(1, song("x", USER))
+            test()
+        }
+    }
+
+    private fun graceOver() = ShadowLooper.idleMainLooper(MusicAssistantPlayer.EDITS_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+    @Test fun aPauseAfterNextStands() = heldUp {
+        player.seekToNextMediaItem()
+        player.pause()
+        waitUntil { ma.state == "paused" }
+        assertEquals("paused at once, not after the wait", 0, ma.sent("player_queues/next"))
+        graceOver()
+        waitUntil(2_000) { ma.sent("player_queues/pause") == 2 }
+        val order = ma.calls.map { it.substringBefore(' ') }.filter { it.endsWith("/next") || it.endsWith("/pause") }
+        assertEquals(listOf("player_queues/pause", "player_queues/next", "player_queues/pause"), order)
+    }
+
+    @Test fun nextIsForgottenOnceAnotherQueueIsPicked() = heldUp {
+        player.seekToNextMediaItem()
+        player.seekToNextMediaItem()
+        player.setMediaItems(listOf(song("n", CONTEXT)), 0, 0)
+        graceOver()
+        settle()
+        assertEquals(0, ma.sent("player_queues/next"))
+    }
+
+    @Test fun nextDoesNotSkipTwoSongs() = heldUp {
+        player.seekToNextMediaItem()
+        // The song ends by itself meanwhile.
+        ma.extendQueue(2, 1)
+        settle(200)
+        graceOver()
+        settle(500)
+        assertEquals(0, ma.sent("player_queues/next"))
+    }
+
+    // Up next laid out again: everything around the song playing is taken out and put back.
+    @Test fun playedSongsStayOnThePhoneWhileUpNextIsLaidOutAgain() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT, "d" to CONTEXT) {
+        tap(2)
+        waitUntil { ma.playing() == "c" && player.currentMediaItemIndex == 2 }
+        ma.slow = { if (it == "player_queues/delete_item") 500 else 0 }
+        player.removeMediaItems(0, 2)
+        player.addMediaItems(0, listOf(song("a", CONTEXT), song("b", CONTEXT)))
+        assertEquals(listOf("a", "b", "c", "d"), returnedNames())
+        settle()
+        assertEquals(listOf("a", "b", "c", "d"), ma.songs())
+        assertEquals(listOf("a", "b", "c", "d"), returnedNames())
+    }
+
     @Test fun playedSongsPutBackAreNotPlayedAgain() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
         tap(1)
         waitUntil { ma.playing() == "b" && player.currentMediaItemIndex == 1 }

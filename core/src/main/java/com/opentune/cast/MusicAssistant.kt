@@ -953,8 +953,12 @@ class MusicAssistant(
 
     /** Takes the queue's song [itemId] out. */
     suspend fun remove(itemId: String) = command {
+        // One already played it leaves where it is, without a word.
+        val rows = _items.value
+        val at = rows.indexOfFirst { it.id == itemId }
+        val played = at >= 0 && at <= rows.indexOfFirst { it.id == _queue.value.itemId }
         queue("player_queues/delete_item", JSONObject().put("item_id_or_index", itemId))
-        takenOut.incrementAndGet()
+        if (!played) takenOut.incrementAndGet()
     }
 
     /** How many songs have been taken out of the queue from here. */
