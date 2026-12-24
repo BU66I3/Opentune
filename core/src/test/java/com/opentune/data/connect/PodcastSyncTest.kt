@@ -7,6 +7,7 @@ import com.opentune.data.podcasts.PodcastShow
 import com.opentune.data.podcasts.Podcasts
 import com.opentune.data.together.NostrEvent
 import com.opentune.data.together.Refusal
+import com.opentune.data.together.RelayLink
 import com.opentune.data.together.RelayReceipt
 import com.opentune.data.together.RoomTransport
 import kotlinx.coroutines.channels.Channel
@@ -447,6 +448,8 @@ class PodcastSyncTest {
         try {
             withTimeout(5000) {
                 assertEquals("a" to 0, pool.sent.receive())
+                // Accepted there first: a relay never sends an older copy than the one it just took.
+                delay(20)
                 pool.connected.value = 2
                 pool.events.emit(mail.event(PodcastPart("phone", 0, PodcastBackup()), 10))
                 assertEquals(setOf("a" to 0, "b" to 0), List(2) { pool.sent.receive() }.toSet())
@@ -456,52 +459,203 @@ class PodcastSyncTest {
         }
     }
 
-    @Test fun unansweredAndInvalidPartsBackOffWithoutBlockingLaterParts() = runBlocking {
-        var clock = 0L
-        val revision = MutableStateFlow(0L)
-        val sent = Channel<Pair<String, Int>>(Channel.UNLIMITED)
-        val pool = object : RoomTransport {
-            override val connected = MutableStateFlow(2)
-            override val events = MutableSharedFlow<NostrEvent>()
-            override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 8)
-            override fun reachable() = listOf("silent", "invalid")
-            override fun start() {}
-            override fun close() {}
-            override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
-            override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
-                val url = relays.single()
-                val index = checkNotNull(mail.open(event)).index
-                sent.trySend(url to index)
-                if (index != 0 || url != "silent") {
-                    receipts.tryEmit(RelayReceipt(url, event.id, if (index == 0) Refusal.Invalid else null))
-                }
-                return true
+    /** Relays that say what they do on their connections, as the app's pool does. */
+    private inner class Relays(vararg urls: String, val answer: (String, Int) -> Refusal? = { _, _ -> null }) : RoomTransport {
+        val open = urls.toMutableList()
+        val sent = Channel<Triple<String, Int, PodcastBackup>>(Channel.UNLIMITED)
+        val silent = mutableSetOf<String>()
+        override val connected = MutableStateFlow(0)
+        override val events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 64)
+        override val links = MutableSharedFlow<RelayLink>(extraBufferCapacity = 64)
+        override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 64)
+        override fun hearing() = open.take(connected.value)
+        override fun reachable() = hearing()
+        override fun start() {}
+        override fun close() {}
+        override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
+        override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+            val url = relays.single()
+            val part = checkNotNull(mail.open(event))
+            sent.trySend(Triple(url, part.index, part.data))
+            if (url !in silent) receipts.tryEmit(RelayReceipt(url, event.id, answer(url, part.index)))
+            return true
+        }
+        suspend fun connect(vararg holds: Pair<String, PodcastPart>) {
+            connected.value = open.size
+            for (url in open) {
+                links.emit(RelayLink.Opened(url))
+                holds.filter { it.first == url }.forEach { links.emit(RelayLink.Stored(url, mail.event(it.second, 50))) }
+                links.emit(RelayLink.CaughtUp(url))
             }
         }
-        val passes = Channel<Long>(Channel.UNLIMITED)
-        val sync = PodcastSync(mail, "phone", pool, revision, {
-            passes.trySend(clock)
-            followed.copy(progress = listOf(played))
-        }, {}, interval = 5, pace = 0, elapsedMs = { clock }, receiptTimeoutMs = 30)
+        suspend fun quiet(ms: Long = 60) {
+            delay(ms)
+            assertTrue(sent.tryReceive().isFailure)
+        }
+    }
+
+    @Test fun refusedAndUnansweredPartsBackOffWithoutBlockingLaterParts() = runBlocking {
+        for (kind in listOf("silent", "invalid")) {
+            var clock = 0L
+            val revision = MutableStateFlow(0L)
+            val pool = Relays(kind) { _, index -> if (index == 0) Refusal.Invalid else null }
+            if (kind == "silent") pool.silent += kind
+            val sync = PodcastSync(mail, "phone", pool, revision, { followed.copy(progress = listOf(played)) }, {},
+                interval = 5, pace = 0, elapsedMs = { clock }, receiptTimeoutMs = 30)
+            sync.start(this)
+            try {
+                withTimeout(5000) {
+                    pool.connect()
+                    assertEquals(listOf(0, 1), List(2) { pool.sent.receive().second })
+                    val again = if (kind == "silent") listOf(0, 1) else listOf(0)
+                    // 30 seconds, then a minute.
+                    for (due in listOf(30_000L, 90_000L)) {
+                        delay(100)
+                        clock = due - 1
+                        revision.value++
+                        pool.quiet()
+                        clock = due
+                        revision.value++
+                        assertEquals(again, List(again.size) { pool.sent.receive().second })
+                    }
+                }
+            } finally {
+                sync.stop()
+            }
+        }
+    }
+
+    // One relay that never answers takes its full wait for every part; the others don't wait with it.
+    @Test fun aSilentRelayDoesNotSlowTheOthers() = runBlocking {
+        val shows = (1..400).map { PodcastShow("MPSP$it", "Show $it") }
+        val pool = Relays("silent", "well").apply { silent += "silent" }
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { PodcastBackup(shows) }, {},
+            interval = 5, pace = 0, receiptTimeoutMs = 60_000)
         sync.start(this)
         try {
             withTimeout(5000) {
-                fun both(index: Int) = setOf("invalid" to index, "silent" to index)
-                assertEquals(both(0), List(2) { sent.receive() }.toSet())
-                assertEquals(both(1), List(2) { sent.receive() }.toSet())
-                for (due in listOf(30_000L, 90_000L)) {
-                    // A fresh pass on the old clock proves both replies/timeouts have settled.
-                    while (passes.tryReceive().isSuccess) Unit
-                    revision.value++
-                    assertEquals(clock, passes.receive())
-                    clock = due - 1
-                    revision.value++
-                    assertEquals(clock, passes.receive())
-                    assertTrue(sent.tryReceive().isFailure)
-                    clock = due
-                    revision.value++
-                    assertEquals(both(0), List(2) { sent.receive() }.toSet())
-                }
+                pool.connect()
+                val got = List(11) { pool.sent.receive() }
+                assertEquals((0..9).toList(), got.filter { it.first == "well" }.map { it.second })
+                assertEquals(1, got.count { it.first == "silent" })
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // A connection lost mid-send mustn't keep the part from the relay once it's back; a refusal stands.
+    @Test fun aNewConnectionTriesUnansweredPartsAtOnceButNotRefusedOnes() = runBlocking {
+        val pool = Relays("lost", "refuses") { url, _ -> if (url == "refuses") Refusal.Invalid else null }.apply { silent += "lost" }
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { followed }, {},
+            interval = 5, pace = 0, elapsedMs = { 0L }, receiptTimeoutMs = 30)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                assertEquals(setOf("lost", "refuses"), List(2) { pool.sent.receive().first }.toSet())
+                pool.quiet(100)
+                pool.silent.clear()
+                for (url in pool.open) pool.links.emit(RelayLink.Closed(url))
+                pool.connect()
+                assertEquals("lost", pool.sent.receive().first)
+                pool.quiet()
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // Reconnecting, or starting the app, sends a relay only what it doesn't hold.
+    @Test fun whatARelayReplaysIsNotSentToItAgain() = runBlocking {
+        val library = followed.copy(progress = listOf(played))
+        val parts = PodcastMail.parts("phone", library)
+        val pool = Relays("full", "old", "none")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library }, {}, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect("full" to parts[0], "full" to parts[1],
+                    "old" to parts[0], "old" to PodcastPart("phone", 1, PodcastBackup(progress = listOf(played.copy(updatedAt = 1)))))
+                assertEquals(setOf("old" to 1, "none" to 0, "none" to 1), List(3) { pool.sent.receive().let { it.first to it.second } }.toSet())
+                pool.quiet()
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // The library is read after the opening: until then it looks empty, and mustn't empty the relays.
+    @Test fun nothingIsSentOrMergedBeforeTheLibraryIsRead() = runBlocking {
+        val library = followed.copy(progress = listOf(played))
+        val read = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val merged = Channel<PodcastBackup>(Channel.UNLIMITED)
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { if (read.isCompleted) library else PodcastBackup() },
+            { merged.trySend(it) }, interval = 5, pace = 0, ready = { read.await() })
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                PodcastMail.parts("phone", library).let { pool.connect("a" to it[0], "a" to it[1]) }
+                pool.events.emit(mail.event(PodcastPart("other", 0, followed), 60))
+                pool.quiet()
+                assertTrue(merged.tryReceive().isFailure)
+                read.complete(Unit)
+                // What came meanwhile is merged then, and the parts held already are left alone.
+                assertEquals(followed, merged.receive())
+                pool.quiet()
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // A minute of listening sends the episode playing, not the forty kept with it.
+    @Test fun aPositionWhilePlayingGoesInASmallPartOfItsOwn() = runBlocking {
+        val history = (1..40).map { played.copy(episode = episode.copy(videoId = "e$it"), updatedAt = it.toLong()) }
+        var library = PodcastBackup(progress = history)
+        val playing = MutableStateFlow(0L)
+        val revision = MutableStateFlow(0L)
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, revision, { library }, {}, interval = 5, pace = 0, playing = playing, playingInterval = 20)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                assertEquals(40, pool.sent.receive().third.progress.size)
+                val now = history[7].copy(positionMs = 56_000, updatedAt = 900)
+                library = PodcastBackup(progress = history.map { if (it.episode == now.episode) now else it })
+                playing.value++
+                assertEquals(Triple("a", PodcastSync.RECENT, PodcastBackup(progress = listOf(now))), pool.sent.receive())
+                pool.quiet()
+                // An episode taken out of the list: the parts are made again, and the small one emptied.
+                library = PodcastBackup(progress = library.progress.drop(1))
+                revision.value++
+                assertEquals(0 to 39, pool.sent.receive().let { it.second to it.third.progress.size })
+                assertEquals(PodcastSync.RECENT to PodcastBackup(), pool.sent.receive().let { it.second to it.third })
+                pool.quiet()
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    @Test fun aMeteredNetworkSharesPlayingPositionsLessOften() = runBlocking {
+        var library = followed
+        val playing = MutableStateFlow(0L)
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library }, {}, interval = 5, pace = 0,
+            playing = playing, playingInterval = 10, meteredInterval = 400, metered = { true })
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                pool.sent.receive()
+                delay(20)
+                library = followed.copy(progress = listOf(played))
+                playing.value++
+                pool.quiet(150)
+                assertEquals(listOf(played), pool.sent.receive().third.progress)
             }
         } finally {
             sync.stop()

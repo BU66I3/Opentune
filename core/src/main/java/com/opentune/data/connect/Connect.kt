@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import com.opentune.playback.next
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.map
@@ -313,7 +314,10 @@ object Connect {
                 podcastCleanupJob?.cancel()
                 podcastErasure?.forget(group.tag)
                 // A first opt-in on a new build has no unknown uploads to erase.
-                podcastErasure?.parts(group.tag)?.let { if (it.lastDate == 0L) it.markMigrated() }
+                podcastErasure?.parts(group.tag)?.let {
+                    if (it.lastDate == 0L) it.markMigrated()
+                    it.forgetWaits()
+                }
             }
         } else retirePodcastParts()
         _syncPodcasts.value = on
@@ -629,6 +633,7 @@ object Connect {
         retirePodcastParts()
         _group.value = group
         // A new Connect group must get fresh consent before it can see private feeds.
+        if (_syncPodcasts.value) com.opentune.data.Pills.info(Tr.t("Podcast sharing is off in the new group. Turn it on again under Your devices."))
         _syncPodcasts.value = false
         // The old group is listened to for a while longer, for its devices that were off just now.
         val former = if (remember) LeftGroups.formerKept((listOfNotNull(old?.encoded) + formerSecrets()).filter { it != group.encoded }.distinct(), heeded) { ConnectGroup.parse(it)?.tag }.take(MAX_FORMER) else emptyList()
@@ -952,9 +957,6 @@ object Connect {
             val sharing = _syncPlays.value && form != "watch"
             val podcasts = _syncPodcasts.value && form == "phone"
             val cleanup = if (podcasts) podcastErasure?.parts(group.tag) else null
-            if (cleanup != null && !cleanup.migrated()) withContext(Dispatchers.Default) {
-                cleanup.includePreviousParts(PodcastMail.parts(myId, com.opentune.data.podcasts.Podcasts.snapshot()).size)
-            }
             val addonSharing = _syncAddons.value && form != "watch"
             // With account sync on, the account's door is listened at on the same connections.
             // Only where someone can be asked to let a device in.
@@ -993,7 +995,12 @@ object Connect {
                 playsSync = PlaysSync(plays, myId, pool, PrefsPlaysStore(prefs ?: error("Connect not initialised")), jobs).also { it.start() }
             }
             podcastMail?.let {
-                podcastSync = PodcastSync(it, myId, pool, cleanup = cleanup).also { sync -> sync.start(jobs) }
+                val library = com.opentune.data.podcasts.Podcasts
+                podcastSync = PodcastSync(it, myId, pool, cleanup = cleanup, metered = { com.opentune.data.settings.AppSettings.onMeteredNetwork() }, ready = {
+                    // Read after the opening, which this session doesn't wait for.
+                    library.loaded.first { read -> read }
+                    if (cleanup != null && !cleanup.migrated()) cleanup.includePreviousParts(PodcastMail.parts(myId, library.snapshot()).size)
+                }).also { sync -> sync.start(jobs) }
             }
             addonMail?.let { addons ->
                 addonsSync = AddonsSync(addons, myId, pool, com.opentune.data.addons.AddonSyncList(), PrefsAddonSyncStore(prefs ?: error("Connect not initialised")), mailJobs ?: mailScope(),
@@ -1113,11 +1120,16 @@ object Connect {
         val parts = queue.parts(group.tag)
         val previous = prefs?.getString("podcast_cleanup_group", null) == group.tag
         if ((_syncPodcasts.value || previous) && !parts.migrated()) {
-            parts.includePreviousParts(PodcastMail.parts(myId, com.opentune.data.podcasts.Podcasts.snapshot()).size)
+            val library = com.opentune.data.podcasts.Podcasts
+            // Not read yet, there's no telling how many: emptying a part that was never there does no harm.
+            parts.includePreviousParts(if (library.loaded.value) PodcastMail.parts(myId, library.snapshot()).size else UNKNOWN_PARTS)
         }
         queue.enqueue(group)
         if (previous) prefs?.edit { remove("podcast_cleanup_group") }
     }
+
+    /** Parts taken to be on the relays when they can't be counted: more than a full library makes. */
+    private const val UNKNOWN_PARTS = 24
 
     private fun resumePodcastCleanup() {
         val queue = podcastErasure ?: return

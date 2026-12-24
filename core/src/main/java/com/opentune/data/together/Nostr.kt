@@ -130,8 +130,8 @@ class RelayPool(
     private val heard = mutableMapOf<String, Long>()
     /** Relays dropped on purpose by [refresh], to connect again without a pause. */
     private val hurry = mutableSetOf<String>()
-    private val seen = object : LinkedHashMap<String, String>(256, .75f, false) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 2000
+    private val seen = object : LinkedHashMap<String, Unit>(256, .75f, false) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Unit>?) = size > 2000
     }
     private val jobs = mutableListOf<Job>()
     /** Relays whose subscription was closed on their side: open, but heard nothing on. */
@@ -165,6 +165,8 @@ class RelayPool(
 
     private val replies = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 128)
     override val receipts: SharedFlow<RelayReceipt> = replies.asSharedFlow()
+    private val _links = MutableSharedFlow<RelayLink>(extraBufferCapacity = 512)
+    override val links: SharedFlow<RelayLink> = _links.asSharedFlow()
     private val _events = MutableSharedFlow<NostrEvent>(extraBufferCapacity = 256)
     override val events: SharedFlow<NostrEvent> = _events.asSharedFlow()
 
@@ -201,6 +203,7 @@ class RelayPool(
                     synchronized(open) { open += url; through -= url; heard[url] = System.currentTimeMillis(); _connected.value = open.size; counted() }
                     backoff = 2_000L
                     opened = true
+                    _links.tryEmit(RelayLink.Opened(url))
                     // With no filters this is a write-only cleanup connection.
                     if (filters.isNotEmpty()) webSocket.send(subscription())
                 }
@@ -219,6 +222,7 @@ class RelayPool(
             })
             synchronized(sockets) { sockets[url] = ws }
             done.await()
+            _links.tryEmit(RelayLink.Closed(url))
             synchronized(open) { open -= url; through -= url; heard -= url; authed -= url; challenges -= url; unsubscribed -= url; _connected.value = open.size; counted() }
             if (closed) break
             if (synchronized(open) { hurry.remove(url) }) continue
@@ -238,10 +242,14 @@ class RelayPool(
                 val event = (msg.getOrNull(2) as? JsonObject)?.let(NostrEvent::parse) ?: return
                 // One of this pool's own, back: the relay passes events on (its speed is its OK's).
                 if (synchronized(recent) { awaiting[event.id]?.remove(url) } != null) RelayHealth.delivered(url)
-                val fresh = synchronized(seen) { seen.put(event.id, url) == null }
+                if (event.kind in KEPT_KINDS) _links.tryEmit(RelayLink.Stored(url, event))
+                val fresh = synchronized(seen) { seen.put(event.id, Unit) == null }
                 if (fresh) _events.tryEmit(event)
             }
-            "EOSE" -> synchronized(open) { if (url in open && through.add(url)) counted() }
+            "EOSE" -> {
+                synchronized(open) { if (url in open && through.add(url)) counted() }
+                _links.tryEmit(RelayLink.CaughtUp(url))
+            }
             "OK" -> {
                 val id = (msg.getOrNull(1) as? JsonPrimitive)?.contentOrNull.orEmpty()
                 val reason = (msg.getOrNull(3) as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -329,8 +337,6 @@ class RelayPool(
         }
     }
 
-    override fun receivedFrom(event: NostrEvent) = synchronized(seen) { seen[event.id]?.ifEmpty { null } }
-
     /** The relays heard on now, the best of them (by [RelayHealth.ranked]) first. */
     override fun hearing(): List<String> = RelayHealth.ranked(synchronized(open) { urls.filter { it in open && it !in unsubscribed } })
 
@@ -349,7 +355,7 @@ class RelayPool(
         val chosen = synchronized(open) { relays.filter { it in open } }.filter { RelayHealth.mayPublish(it, now) }
         val targets = chosen.mapNotNull { synchronized(sockets) { sockets[it] } }
         if (targets.isEmpty()) return fallback && publish(event)
-        synchronized(seen) { seen[event.id] = "" } // our own copy coming back isn't news
+        synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
         synchronized(recent) { recent[event.id] = frame }
         if (filters.isNotEmpty()) await(event, chosen, now)
@@ -377,7 +383,7 @@ class RelayPool(
 
     /** Sends [event] to every connected relay that takes it; false if none is connected. */
     override fun publish(event: NostrEvent): Boolean {
-        synchronized(seen) { seen[event.id] = "" } // our own copy coming back isn't news
+        synchronized(seen) { seen[event.id] = Unit } // our own copy coming back isn't news
         val frame = buildJsonArray { add(JsonPrimitive("EVENT")); add(event.toJson()) }.toString()
         val now = System.currentTimeMillis()
         synchronized(recent) { recent[event.id] = frame }
@@ -420,6 +426,8 @@ class RelayPool(
         private const val PING_S = 8L
         private const val SUB = "room"
         internal const val AUTH_KIND = 22242
+        /** Kinds a relay keeps the newest of, by author and "d" tag. */
+        private val KEPT_KINDS = 30000..39999
         /** Failed connections in a row after which a relay counts as down, and its pause then. */
         private const val DOWN_AFTER = 6
         private const val DOWN_MS = 15 * 60_000L

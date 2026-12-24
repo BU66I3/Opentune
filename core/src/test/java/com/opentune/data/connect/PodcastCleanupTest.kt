@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import com.opentune.data.together.RelayLink
 import com.opentune.data.together.RelayReceipt
 import com.opentune.data.podcasts.PodcastBackup
 import com.opentune.data.together.NostrEvent
@@ -166,13 +167,13 @@ class PodcastCleanupTest {
         assertEquals(setOf(0), parts("second").knownIndices())
     }
 
-    @Test fun anOldPartOutsideTheEstimateIsRememberedOnlyAtItsSource() = runBlocking {
+    @Test fun anOldPartOutsideTheEstimateIsRememberedAtEveryRelayThatHoldsIt() = runBlocking {
         val mail = PodcastMail(ConnectGroup.generate().secret)
-        val parts = PodcastCleanup(prefs, "group", "phone", listOf("a", "b"))
+        val parts = PodcastCleanup(prefs, "group", "phone", listOf("a", "b", "c"))
         val pool = object : RoomTransport {
             override val connected = MutableStateFlow(0)
             override val events = MutableSharedFlow<NostrEvent>()
-            override fun receivedFrom(event: NostrEvent) = "b"
+            override val links = MutableSharedFlow<RelayLink>(extraBufferCapacity = 8)
             override fun start() {}
             override fun close() {}
             override fun publish(event: NostrEvent): Boolean = error("Offline")
@@ -182,10 +183,13 @@ class PodcastCleanupTest {
         try {
             val old = PodcastBackup().subscription(com.opentune.data.podcasts.PodcastShow("MPSPrestore", "Show"), true, 10)
             withTimeout(5000) {
-                pool.events.emit(mail.event(PodcastPart("phone", 5, old), 100))
-                while (!parts.pending()) kotlinx.coroutines.yield()
+                val event = mail.event(PodcastPart("phone", 5, old), 100)
+                // The pool passes the event on once, but says it of each relay.
+                pool.events.emit(event)
+                for (url in listOf("b", "c")) pool.links.emit(RelayLink.Stored(url, event))
+                while (parts.due().size < 2) kotlinx.coroutines.delay(5)
             }
-            assertEquals(listOf("b"), parts.due())
+            assertEquals(listOf("b", "c"), parts.due())
             assertEquals(setOf(5), parts.knownIndices())
         } finally {
             sync.stop()
@@ -237,6 +241,74 @@ class PodcastCleanupTest {
                 assertEquals(if (kind == "offline") 0 else pass + 1, attempts)
                 now = restored().nextAttempt()!!
             }
+        }
+    }
+
+    // Off (refused), on again (accepted), off: the links go at once, not when the old wait ends.
+    @Test fun anEarlierRefusalDoesNotHoldUpErasingWhatWasAcceptedSince() = runBlocking {
+        fun restored() = PodcastCleanup(prefs, "again", "phone", listOf("a", "b"))
+        val mail = PodcastMail(ConnectGroup.generate().secret)
+        restored().remember("a", 0, 100)
+        restored().clear(mail, Relay(Refusal.Unwelcome), 50)
+        assertTrue(restored().due().isEmpty())
+        restored().accepted("a")
+        assertEquals(listOf("a"), restored().due())
+        restored().clear(mail, Relay(Refusal.Unwelcome), 50)
+        assertTrue(restored().due().isEmpty())
+        restored().forgetWaits()
+        val relay = Relay()
+        restored().clear(mail, relay, 50)
+        assertEquals(1, relay.sent.size)
+        assertFalse(restored().pending())
+    }
+
+    @Test fun aRelayRefusingForAWeekIsLeftAlone() = runBlocking {
+        var now = 1000L
+        fun restored() = PodcastCleanup(prefs, "never", "phone", listOf("a")) { now }
+        val mail = PodcastMail(ConnectGroup.generate().secret)
+        val relay = Relay(Refusal.Banned)
+        restored().remember("a", 0, 100)
+        repeat(PodcastCleanup.GIVE_UP_AFTER) {
+            assertTrue(restored().pending())
+            restored().clear(mail, relay, 50)
+            now += 86_400_000L
+        }
+        assertFalse(restored().pending())
+        assertEquals(PodcastCleanup.GIVE_UP_AFTER, relay.sent.size)
+    }
+
+    // Nothing is left to erase where a part was turned away, unless it was sent there before or
+    // the relay never answered.
+    @Test fun onlyWhatARelayMayHoldIsRemembered() = runBlocking {
+        val parts = PodcastCleanup(prefs, "held", "phone", listOf("no", "silent", "before"))
+        parts.remember("before", 0, 100)
+        val pool = object : RoomTransport {
+            override val connected = MutableStateFlow(3)
+            override val events = MutableSharedFlow<NostrEvent>()
+            override val receipts = MutableSharedFlow<RelayReceipt>(extraBufferCapacity = 8)
+            val asked = Channel<String>(Channel.UNLIMITED)
+            override fun reachable() = listOf("no", "silent", "before")
+            override fun start() {}
+            override fun close() {}
+            override fun publish(event: NostrEvent): Boolean = error("Unexpected broadcast")
+            override fun publish(event: NostrEvent, relays: Collection<String>): Boolean {
+                val url = relays.single()
+                if (url != "silent") receipts.tryEmit(RelayReceipt(url, event.id, Refusal.Unwelcome))
+                return asked.trySend(url).isSuccess
+            }
+        }
+        val show = com.opentune.data.podcasts.PodcastShow("MPSPheld", "Show")
+        val sync = PodcastSync(PodcastMail(ConnectGroup.generate().secret), "phone", pool, MutableStateFlow(0L),
+            { PodcastBackup().subscription(show, true, 10) }, {}, interval = 5, pace = 0, cleanup = parts, receiptTimeoutMs = 50)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                repeat(3) { pool.asked.receive() }
+                while (parts.due().contains("no")) kotlinx.coroutines.delay(5)
+            }
+            assertEquals(listOf("silent", "before"), parts.due())
+        } finally {
+            sync.stop()
         }
     }
 }

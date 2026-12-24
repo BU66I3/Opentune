@@ -2,30 +2,40 @@ package com.opentune.data.connect
 
 import com.opentune.data.podcasts.PodcastBackup
 import com.opentune.data.podcasts.Podcasts
-import com.opentune.data.together.RoomTransport
+import com.opentune.data.together.NostrEvent
 import com.opentune.data.together.Refusal
+import com.opentune.data.together.RelayLink
+import com.opentune.data.together.RoomTransport
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Shares a snapshot on connection, then only changed parts. Local files are the offline queue. */
+/**
+ * Keeps this device's podcasts on each relay, in parts, and merges the other devices' in. Each
+ * relay has a sender of its own, so one that's slow or silent holds up no other, and is sent only
+ * the parts it doesn't hold already, going by what it replays when it connects. Local files are
+ * the offline queue.
+ */
 internal class PodcastSync(
     private val mail: PodcastMail,
     private val myId: String,
@@ -35,31 +45,46 @@ internal class PodcastSync(
     private val merge: (PodcastBackup) -> Unit = Podcasts::mergeShared,
     private val interval: Long = 5_000L,
     private val pace: Long = 250L,
-    /** How often a position saved as an episode plays is shared: each would resend a whole part. */
+    /** How often a position saved as an episode plays is shared, and how often on a metered network. */
     private val playingInterval: Long = 60_000L,
+    private val meteredInterval: Long = 5 * 60_000L,
+    private val metered: () -> Boolean = { false },
     private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
     /** Positions saved as an episode plays (see [Podcasts.playingChanges]). */
     private val playing: StateFlow<Long> = Podcasts.playingChanges,
     private val cleanup: PodcastCleanup? = null,
     private val receiptTimeoutMs: Long = 10_000L,
+    /** How long a relay has to replay what it holds before it's sent to regardless. */
+    private val replayWaitMs: Long = 10_000L,
+    /**
+     * Returns once the library has been read. What arrives before then waits, and nothing is sent:
+     * a library not read yet looks empty, and would empty this device's parts on every relay.
+     */
+    private val ready: suspend () -> Unit = {},
 ) {
     private val jobs = mutableListOf<Job>()
+
+    /** One of this device's parts as a relay holds it: accepted, or replayed by it. */
+    private data class Copy(val data: PodcastBackup, val created: Long)
+
+    /** A connection to a relay: [caught] once it has replayed all it holds. A new one starts afresh. */
+    private data class Link(val epoch: Long, val caught: Boolean, val parts: Map<Int, Copy> = emptyMap())
+    private val links = MutableStateFlow<Map<String, Link>>(emptyMap())
+    private val epochs = AtomicLong(0L)
+
     /**
      * Indices of this device's parts that may hold something on the relays: sent with data since
      * this sync started, or replayed with data (from before a restart). One past the parts there
      * are now (the list shrank) is sent as an empty part, as it may hold a removed show's private
-     * feed address, and again with every part when a relay connects or at the daily refresh.
+     * feed address.
      */
     private val published = MutableStateFlow(cleanup?.knownIndices().orEmpty())
-    /** This device's parts as relays replayed them, by index: one that differs from what was sent is sent again. */
-    private val replayed = MutableStateFlow<Map<Int, PodcastBackup>>(emptyMap())
-    /** Track each connection so a quick drop and rejoin between passes still gets a copy. */
-    private data class Connections(val revision: Long, val opened: Map<String, Long>, val count: Int)
-    private val joined = MutableStateFlow(Connections(0, emptyMap(), 0))
+
     /** Other devices' parts, merged off the pool's event buffer (a full one drops events for every listener). */
     private val incoming = Channel<PodcastBackup>(Channel.UNLIMITED)
 
     fun start(scope: CoroutineScope) {
+        val known = transport.links
         // Listen before the pool starts so an immediate replay cannot be missed.
         jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
             transport.events.collect { event ->
@@ -70,44 +95,266 @@ internal class PodcastSync(
                 if (part.device != myId) {
                     // Empty replacement parts clear relay storage, never the listener's library.
                     if (part.data != PodcastBackup()) incoming.trySend(part.data.checkedShared())
-                } else {
-                    // Not past a moment from now: relays refuse events dated ahead, and one kept
-                    // while the clock ran fast mustn't date every later part ahead too.
-                    lastCreated.accumulateAndGet(minOf(event.createdAt, nowSeconds() + AHEAD_S)) { a, b -> maxOf(a, b) }
-                    if (part.data != PodcastBackup()) {
-                        // An earlier build may have sent more parts than the migration estimate.
-                        val source = transport.receivedFrom(event)
-                        val context = currentCoroutineContext()
-                        synchronized(this@PodcastSync) {
-                            context.ensureActive()
-                            if (source != null) cleanup?.remember(source, part.index, minOf(event.createdAt, nowSeconds() + AHEAD_S))
-                            published.update { it + part.index }
-                        }
-                    }
-                    replayed.update { it + (part.index to part.data) }
+                } else if (known == null) {
+                    // From one of the relays, it can't be said which: none is taken to hold more than this.
+                    replayed(null, part, event)
                 }
             }
         }
-        jobs += scope.launch { for (data in incoming) merge(data) }
+        if (known != null) jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            // Every relay replays its own copy, each opened once.
+            val opened = object : LinkedHashMap<String, PodcastPart?>() {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PodcastPart?>?) = size > 512
+            }
+            known.collect { link ->
+                when (link) {
+                    is RelayLink.Opened -> links.update { it + (link.url to Link(epochs.incrementAndGet(), caught = false)) }
+                    is RelayLink.Stored -> {
+                        val id = link.event.id
+                        val own = if (id in opened) opened[id] else
+                            mail.open(link.event, checked = false)?.takeIf { it.device == myId }.also { opened[id] = it }
+                        currentCoroutineContext().ensureActive()
+                        if (own != null) replayed(link.url, own, link.event)
+                    }
+                    is RelayLink.CaughtUp -> links.update { all -> all[link.url]?.let { all + (link.url to it.copy(caught = true)) } ?: all }
+                    is RelayLink.Closed -> links.update { it - link.url }
+                }
+            }
+        }
         jobs += scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var before = 0
             transport.connected.collect { count ->
-                val before = joined.value
-                val next = before.revision + 1
-                val opened = (transport.hearing() + transport.reachable()).associateWith { before.opened[it] ?: next }
-                joined.value = Connections(next, opened, count)
+                val open = (transport.hearing() + transport.reachable()).toSet()
+                val local = open.isEmpty() && transport.receipts == null
+                val now = if (!local) open else if (count > 0) setOf(LOCAL) else emptySet()
+                links.update { old ->
+                    // A transport that reports each relay is believed; this only makes up for a report lost.
+                    val kept = if (known == null) old.filterKeys { it in now } else old
+                    kept + now.filter { it !in kept || (local && count > before) }
+                        .associateWith { Link(epochs.incrementAndGet(), caught = known == null) }
+                }
+                before = count
             }
         }
         jobs += scope.launch {
-            transport.connected.map { it > 0 }.distinctUntilChanged().collectLatest { connected ->
-                if (connected) share()
-            }
+            ready()
+            // Parts noted while the library was read (see [ready]) count too.
+            published.update { it + cleanup?.knownIndices().orEmpty() }
+            launch { for (data in incoming) merge(data) }
+            serveAll()
         }
     }
 
     // Stop and the socket write plus its cleanup record must not pass each other.
     @Synchronized fun stop() = jobs.forEach { it.cancel() }
 
+    /** [url] (null: a relay unknown) sent [event], this device's own [part]. */
+    private suspend fun replayed(url: String?, part: PodcastPart, event: NostrEvent) {
+        // Not past a moment from now: relays refuse events dated ahead, and one kept
+        // while the clock ran fast mustn't date every later part ahead too.
+        val created = minOf(event.createdAt, nowSeconds() + AHEAD_S)
+        lastCreated.accumulateAndGet(created) { a, b -> maxOf(a, b) }
+        if (part.data != PodcastBackup()) {
+            // An earlier build may have sent more parts than the migration estimate.
+            val context = currentCoroutineContext()
+            synchronized(this) {
+                context.ensureActive()
+                if (url != null) cleanup?.remember(url, part.index, created)
+                published.update { it + part.index }
+            }
+        }
+        links.update { all ->
+            all.mapValues { (at, link) ->
+                val have = link.parts[part.index]
+                when {
+                    url != null && at != url -> link
+                    // The copy just accepted there is newer than one it sends back late.
+                    url != null && have != null && created < have.created -> link
+                    else -> link.copy(parts = link.parts + (part.index to Copy(part.data, created)))
+                }
+            }
+        }
+    }
+
+    // ---- What is shared ----------------------------------------------------
+
+    private class Packet(val index: Int, val data: PodcastBackup, val created: Long, sign: () -> NostrEvent) {
+        /** Made once, whichever relays it goes to. */
+        val event by lazy(sign)
+    }
+
+    private class Base(val data: PodcastBackup, val parts: List<PodcastPart>, val at: Long)
+
+    private val building = Mutex()
+    private var base: Base? = null
+    private var recent: PodcastPart? = null
+    private var builtFor: Pair<Long, Long>? = null
+    private val packets = HashMap<Int, Packet>()
+
+    /**
+     * The parts as they should be on every relay. A few positions that moved since the parts were
+     * made go in a small part of their own ([RECENT]): otherwise each minute of listening would
+     * send a whole part, forty episodes, to every relay. Merged by date, the newer row wins there.
+     * Everything is made again if the last was before [notBefore].
+     */
+    private suspend fun partsFor(revision: Long, tick: Long, notBefore: Long): List<Packet> = building.withLock {
+        val stale = base?.let { it.at < notBefore } != false
+        if (stale || builtFor != revision to tick) {
+            val data = snapshot()
+            val moved = base?.takeUnless { stale }?.let { movedSince(it.data, data) }
+            if (moved == null) {
+                base = Base(data, PodcastMail.parts(myId, data), elapsedMs())
+                recent = null
+            } else recent = moved.data.takeIf { it != PodcastBackup() }?.let { moved }
+            builtFor = revision to tick
+        }
+        val parts = listOfNotNull(recent) + base!!.parts
+        val there = parts.mapTo(HashSet()) { it.index }
+        val all = parts + published.value.filter { it !in there }.sorted().map { PodcastPart(myId, it, PodcastBackup()) }
+        // Later than everything of this device's seen or sent: relays keep the newest of a part.
+        val date by lazy { nextDate(cleanup?.lastDate ?: 0L).also { d -> lastCreated.accumulateAndGet(d) { a, b -> maxOf(a, b) } } }
+        val now = nowSeconds()
+        all.map { part ->
+            val other = links.value.values.mapNotNull { it.parts[part.index] }.filter { it.data != part.data }.maxOfOrNull { it.created } ?: 0L
+            packets[part.index]?.takeIf { it.data == part.data && it.created > other && now - it.created < REUSE_S }
+                ?: date.let { d -> Packet(part.index, part.data, d) { mail.event(part, d) } }.also { packets[part.index] = it }
+        }
+    }
+
+    /** The positions that differ between [then] and [now] as one small part (empty if none do); null if more than that changed. */
+    private fun movedSince(then: PodcastBackup, now: PodcastBackup): PodcastPart? {
+        if (then.shows != now.shows || then.followedAt != now.followedAt || then.removedAt != now.removedAt) return null
+        val before = then.progress.filter { it.hasProgress }.associateBy { it.episode.videoId }
+        val rows = now.progress.filter { it.hasProgress }
+        if (before.keys.any { id -> rows.none { it.episode.videoId == id } }) return null
+        val moved = rows.filter { before[it.episode.videoId] != it }
+        if (moved.isEmpty()) return PodcastPart(myId, RECENT, PodcastBackup())
+        if (moved.size > RECENT_ROWS) return null
+        return PodcastMail.parts(myId, PodcastBackup(progress = moved)).singleOrNull()?.copy(index = RECENT)
+    }
+
+    // ---- Each relay --------------------------------------------------------
+
+    /** A part a relay didn't take, waiting to be tried again. [unanswered]: it never said, so a new connection tries at once. */
+    private data class Retry(val data: PodcastBackup, val after: Long, val waitMs: Long, val unanswered: Boolean)
+    private val retries = ConcurrentHashMap<String, MutableMap<Int, Retry>>()
+
+    private suspend fun serveAll(): Unit = coroutineScope {
+        val serving = HashMap<String, Pair<Long, Job>>()
+        links.collect { now ->
+            for (url in serving.keys - now.keys) serving.remove(url)?.second?.cancelAndJoin()
+            for ((url, link) in now) {
+                if (serving[url]?.first == link.epoch) continue
+                serving[url]?.second?.cancelAndJoin()
+                serving[url] = link.epoch to launch { serve(url) }
+            }
+        }
+    }
+
+    /** Keeps the relay [url] up to date for as long as this connection to it lasts. */
+    private suspend fun serve(url: String) {
+        withTimeoutOrNull(replayWaitMs) { links.first { it[url]?.caught == true } }
+        val waits = retries.getOrPut(url) { ConcurrentHashMap() }
+        waits.values.removeAll { it.unanswered }
+        var refreshed = Long.MIN_VALUE
+        var refreshAt = elapsedMs() + DAY_MS
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val passAt = elapsedMs()
+            if (passAt >= refreshAt) {
+                // Once a day everything goes again: a relay may have dropped it, and a position
+                // saved every few seconds mustn't keep putting that off.
+                refreshed = passAt
+                refreshAt = passAt + DAY_MS
+                links.update { all -> all[url]?.let { all + (url to it.copy(parts = emptyMap())) } ?: all }
+            }
+            val revision = changes.value
+            val tick = playing.value
+            val parts = partsFor(revision, tick, refreshed)
+            val sharedFrom = published.value
+            // A changed part (above all an empty replacement) can go at once.
+            waits.entries.removeAll { (index, wait) -> parts.none { it.index == index && it.data == wait.data } }
+            val open = url == LOCAL || url in transport.reachable()
+            var paused = false
+            if (open) for (part in parts) {
+                if (links.value[url]?.parts?.get(part.index)?.data == part.data) continue
+                if ((waits[part.index]?.after ?: Long.MIN_VALUE) > elapsedMs()) continue
+                paused = !send(url, part, waits)
+                if (paused) break
+                delay(pace)
+            }
+            delay(interval)
+            if (paused) continue
+            val every = if (metered()) meteredInterval else playingInterval
+            val until = minOf(refreshAt, waits.values.minOfOrNull { it.after } ?: Long.MAX_VALUE) - elapsedMs()
+            // One refusing for a while says nothing when it's over: looked at again now and then.
+            withTimeoutOrNull(if (open) until else minOf(until, playingInterval)) {
+                merge(
+                    changes.filter { it != revision },
+                    published.filter { now -> now.any { it !in sharedFrom && parts.none { p -> p.index == it } } },
+                    // It replayed another copy than the one it should hold.
+                    if (!open) emptyFlow() else links.filter { all ->
+                        val held = all[url]?.parts
+                        held != null && parts.any { it.index !in waits && held[it.index]?.data != it.data }
+                    },
+                    // A position saved as an episode plays: shared with the next pass at the latest.
+                    playing.filter { it != tick }.map { delay(passAt + every - elapsedMs()) },
+                ).first()
+            }
+        }
+    }
+
+    /** Sends [part] to [url]; false if nothing more should go there for now. */
+    private suspend fun send(url: String, part: Packet, waits: MutableMap<Int, Retry>): Boolean {
+        if (url == LOCAL) {
+            if (!transport.publish(part.event)) return false
+            if (part.data != PodcastBackup()) published.update { it + part.index }
+            holds(url, part)
+            return true
+        }
+        var noted = false
+        val receipt = transport.sendPodcastPart(part.event, url, receiptTimeoutMs, this) {
+            if (part.data != PodcastBackup()) {
+                noted = cleanup?.remember(url, part.index, part.created) == true
+                published.update { it + part.index }
+            }
+        }
+        if (receipt != null && receipt.refusal == null) {
+            waits.remove(part.index)
+            cleanup?.accepted(url)
+            holds(url, part)
+            return true
+        }
+        val refusal = receipt?.refusal
+        // Turned away, it isn't kept there, and needn't be erased later. Unless the answer was to
+        // log in: the pool does, and sends it again.
+        if (noted && refusal != null && refusal != Refusal.AuthRequired && refusal != Refusal.Duplicate) cleanup?.unstored(url, part.index)
+        // Dated afresh next time: the relay may hold a newer one.
+        if (refusal != null) building.withLock { if (packets[part.index] === part) packets.remove(part.index) }
+        // RelayHealth has the whole connection wait.
+        if (refusal == Refusal.RateLimited) return false
+        val wait = minOf(MAX_WAIT_MS, (waits[part.index]?.waitMs ?: (FIRST_WAIT_MS / 2)) * 2)
+        waits[part.index] = Retry(part.data, elapsedMs() + wait, wait, unanswered = receipt == null)
+        return true
+    }
+
+    private fun holds(url: String, part: Packet) = links.update { all ->
+        all[url]?.let { all + (url to it.copy(parts = it.parts + (part.index to Copy(part.data, part.created)))) } ?: all
+    }
+
     internal companion object {
+        /** A transport without relays of its own (a test's, a local one). */
+        private const val LOCAL = ""
+        private const val DAY_MS = 24 * 60 * 60_000L
+        private const val FIRST_WAIT_MS = 30_000L
+        private const val MAX_WAIT_MS = 3_600_000L
+        /** A part made longer ago than this is dated and signed again before it goes to another relay. */
+        private const val REUSE_S = 600L
+
+        /** The part of positions changed since the others were made: far past any index those reach. */
+        const val RECENT = 1 shl 20
+        private const val RECENT_ROWS = 10
+
         /** How far ahead of the clock an event may be dated: relays refuse ones further ahead. */
         const val AHEAD_S = 60L
 
@@ -118,120 +365,10 @@ internal class PodcastSync(
          * as relays keep the newest, and on a tie the lower id. Shared by each session's sync, as a
          * new one can start within the same second; a replay raises it after a clock went back.
          */
-        val lastCreated = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastCreated = AtomicLong(0L)
 
         fun nextDate(previous: Long = 0L): Long = nowSeconds().let {
             maxOf(it, minOf(maxOf(previous, lastCreated.get()) + 1, it + AHEAD_S))
-        }
-    }
-
-    private data class Retry(val data: PodcastBackup, val after: Long, val waitMs: Long)
-    private val retries = mutableMapOf<Pair<String, Int>, Retry>()
-
-    private suspend fun share() {
-        // Keep a separate cursor per relay. A temporary refusal leaves its accepted parts intact.
-        val sent = mutableMapOf<String, MutableMap<Int, PodcastBackup>>()
-        val day = 24 * 60 * 60_000L
-        var refreshAt = elapsedMs() + day
-        var relays = joined.value
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            // Position changes can arrive every few seconds. They must not keep
-            // postponing the refresh of unchanged subscriptions and removals.
-            val now = elapsedMs()
-            if (now >= refreshAt) {
-                sent.clear()
-                refreshAt = now + day
-            }
-            val joins = joined.value
-            val reachable = transport.reachable()
-            val local = reachable.isEmpty() && transport.receipts == null && transport.hearing().isEmpty()
-            if (local && joins.count > relays.count) sent.clear()
-            for ((url, epoch) in joins.opened) if (relays.opened[url] != epoch) sent.remove(url)
-            relays = joins
-            // Invalidate every stale receipt, even when a different relay just connected.
-            val seen = replayed.value
-            for ((index, data) in seen) for (parts in sent.values) {
-                if (parts[index] != data) parts.remove(index)
-            }
-            replayed.update { m -> m.filterNot { (index, data) -> seen[index] === data } }
-            val revision = changes.value
-            val tick = playing.value
-            val passAt = elapsedMs()
-            val current = PodcastMail.parts(myId, snapshot())
-            val known = published.value
-            val parts = current + known.filter { it >= current.size }.sorted().map { PodcastPart(myId, it, PodcastBackup()) }
-            val targets = if (local) listOf("") else reachable
-            val paused = mutableSetOf<String>()
-            // A changed part (especially an empty replacement) can go immediately.
-            val payloads = parts.associate { it.index to it.data }
-            retries.entries.removeAll { (key, retry) -> payloads[key.second] != retry.data }
-            val created = nextDate(cleanup?.lastDate ?: 0L)
-            for (part in parts) {
-                val missing = targets.filter {
-                    it !in paused && sent[it]?.get(part.index) != part.data &&
-                        (retries[it to part.index]?.after ?: Long.MIN_VALUE) <= elapsedMs()
-                }
-                if (missing.isEmpty()) continue
-                val event = mail.event(part, created)
-                val results = coroutineScope {
-                    missing.map { url ->
-                        async {
-                            currentCoroutineContext().ensureActive()
-                            val refusal = if (local) {
-                                if (transport.publish(event)) null else Refusal.Other
-                            } else {
-                                val receipt = transport.sendPodcastPart(event, url, receiptTimeoutMs, this@PodcastSync) {
-                                    if (part.data != PodcastBackup()) {
-                                        cleanup?.remember(url, part.index, created)
-                                        published.update { it + part.index }
-                                    }
-                                }
-                                if (receipt == null) Refusal.Other else receipt.refusal
-                            }
-                            url to refusal
-                        }
-                    }.awaitAll()
-                }
-                for ((url, refusal) in results) {
-                    val key = url to part.index
-                    if (refusal != null) {
-                        if (local || refusal == Refusal.RateLimited) {
-                            // RelayHealth controls the connection-wide rate limit.
-                            paused.add(url)
-                        } else {
-                            val wait = minOf(3_600_000L, (retries[key]?.waitMs ?: 15_000L) * 2)
-                            retries[key] = Retry(part.data, elapsedMs() + wait, wait)
-                        }
-                        continue
-                    }
-                    retries.remove(key)
-                    lastCreated.accumulateAndGet(created) { a, b -> maxOf(a, b) }
-                    sent.getOrPut(url) { mutableMapOf() }[part.index] = part.data
-                    if (part.data != PodcastBackup()) published.update { it + part.index }
-                }
-                if (paused.size == targets.size) break
-                delay(pace)
-            }
-            delay(interval)
-            if (paused.isNotEmpty() || targets.isEmpty()) continue
-            // As this pass left it: what it sent itself isn't news.
-            val sentOut = published.value
-            // A connected relay can leave its refusal cooldown without reconnecting.
-            val nextRetry = retries.filterKeys { it.first in targets }.values.minOfOrNull { it.after }
-            val wait = minOf(refreshAt, nextRetry ?: Long.MAX_VALUE) - elapsedMs()
-            val cooling = !local && reachable.size < joins.count
-            withTimeoutOrNull(if (cooling) minOf(wait, playingInterval) else wait) {
-                // A change here, a part of ours replayed since, or another relay connected.
-                kotlinx.coroutines.flow.merge(
-                    changes.filter { it != revision },
-                    published.filter { it != sentOut }.map { },
-                    replayed.filter { it.isNotEmpty() }.map { },
-                    joined.filter { it != relays }.map { },
-                    // A position saved as an episode plays: shared with the next pass at the latest.
-                    playing.filter { it != tick }.map { delay(passAt + playingInterval - elapsedMs()) },
-                ).first()
-            }
         }
     }
 }

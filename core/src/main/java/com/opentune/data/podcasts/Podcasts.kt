@@ -81,12 +81,21 @@ object Podcasts {
         generation++
         if (f.isFile) runCatching { json.decodeFromString(PodcastBackup.serializer(), f.readText()) }
             .onSuccess { applyBackup(it) }
+            // Unreadable isn't empty: nothing is shared this run, or the other devices' relays
+            // would lose this one's parts to a library that only looks empty.
+            .onFailure { Log.w(TAG, "the saved podcasts can't be read", it); return }
+        _loaded.value = true
     }
+
+    private val _loaded = MutableStateFlow(false)
+    /** Whether the saved podcasts have been read: before that, none here means not read, not none. */
+    internal val loaded: StateFlow<Boolean> = _loaded.asStateFlow()
 
     /** Lets go of the file and forgets everything, so a test's podcasts don't reach the next test. */
     @Synchronized
     internal fun reset() {
         file = null
+        _loaded.value = false
         generation++
         applyBackup(PodcastBackup())
     }

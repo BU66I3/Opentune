@@ -52,13 +52,30 @@ internal class PodcastCleanup(
         }
     }
 
-    fun remember(url: String, index: Int, created: Long) = synchronized(prefs) {
+    /** Notes that part [index] is on its way to [url], which may keep it. True if that wasn't known yet. */
+    fun remember(url: String, index: Int, created: Long): Boolean = synchronized(prefs) {
         val part = index.toString()
         val known = indices(url)
         prefs.edit {
             if (part !in known) putStringSet(prefix + url, known + part)
             if (created > lastDate) putLong(prefix + "date", created)
         }
+        part !in known
+    }
+
+    /** [url] turned away part [index], never sent there before: there's nothing of it to erase. */
+    fun unstored(url: String, index: Int) = synchronized(prefs) {
+        prefs.edit { putStringSet(prefix + url, indices(url) - index.toString()) }
+    }
+
+    /** [url] takes this device's parts now: an earlier refusal mustn't hold up erasing them. */
+    fun accepted(url: String) {
+        if (prefs.contains(prefix + "retry_" + url) || prefs.contains(prefix + "refused_" + url)) forgetWaits(listOf(url))
+    }
+
+    /** Sharing starts again: erasing what it sends isn't held up by a wait from before. */
+    fun forgetWaits(urls: List<String> = relays) = prefs.edit {
+        for (url in urls) for (key in listOf("wait_", "retry_", "refused_")) remove(prefix + key + url)
     }
 
     fun due(now: Long = clock()) = relays.filter {
@@ -71,7 +88,15 @@ internal class PodcastCleanup(
     private fun defer(url: String, permanent: Boolean) {
         val previous = prefs.getLong(prefix + "wait_" + url, 30_000L)
         val wait = if (permanent) 86_400_000L else minOf(previous * 2, 3_600_000L)
+        val refused = prefs.getInt(prefix + "refused_" + url, 0) + if (permanent) 1 else 0
+        // A relay that won't have this device a week running isn't asked for ever, nor is a former
+        // group's key kept for it.
+        if (refused >= GIVE_UP_AFTER) return synchronized(prefs) {
+            prefs.edit { remove(prefix + url) }
+            forgetWaits(listOf(url))
+        }
         prefs.edit {
+            putInt(prefix + "refused_" + url, refused)
             putLong(prefix + "wait_" + url, wait)
             putLong(prefix + "retry_" + url, clock() + wait)
         }
@@ -100,6 +125,7 @@ internal class PodcastCleanup(
                                 putStringSet(prefix + url, indices(url) - part)
                                 remove(prefix + "wait_" + url)
                                 remove(prefix + "retry_" + url)
+                                remove(prefix + "refused_" + url)
                             }
                             if (date > lastDate) lastDate = date
                         }
@@ -115,6 +141,11 @@ internal class PodcastCleanup(
             }
             if (completed != true && indices(url).isNotEmpty()) defer(url, permanent = false)
         }
+    }
+
+    companion object {
+        /** Refusals in a row, a day apart, after which a relay is left alone. */
+        const val GIVE_UP_AFTER = 7
     }
 }
 
