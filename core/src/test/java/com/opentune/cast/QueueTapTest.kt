@@ -505,6 +505,43 @@ class QueueTapTest {
         assertEquals(listOf("player_queues/pause", "player_queues/next", "player_queues/pause"), order)
     }
 
+    @Test fun aPauseHeldBehindNextLeavesAnotherQueuePlaying() = heldUp {
+        player.seekToNextMediaItem()
+        player.pause()
+        waitUntil { ma.state == "paused" }
+        ma.slow = { 0 }
+        player.setMediaItems(listOf(song("n", CONTEXT)), 0, 0)
+        player.play()
+        graceOver()
+        settle()
+        assertEquals(1, ma.sent("player_queues/pause"))
+        assertEquals("n", ma.playing())
+    }
+
+    @Test fun playGoesAtOnceAndPauseAfterItStands() = heldUp {
+        player.pause()
+        waitUntil { ma.state == "paused" }
+        player.seekToNextMediaItem()
+        player.play()
+        waitUntil { ma.sent("player_queues/play") == 1 }
+        assertEquals(0, ma.sent("player_queues/next"))
+        player.pause()
+        graceOver()
+        waitUntil(2_000) { ma.sent("player_queues/pause") == 3 }
+        val order = ma.calls.map { it.substringBefore(' ') }.filter { c -> listOf("/next", "/pause", "/play").any(c::endsWith) }
+        assertEquals(listOf("pause", "play", "pause", "next", "pause"), order.map { it.substringAfterLast('/') })
+    }
+
+    @Test fun aSongPickedTakesThePlaceOfNext() = heldUp {
+        player.addMediaItem(2, song("y", USER))
+        player.seekToNextMediaItem()
+        tap(2)
+        ma.slow = { 0 }
+        graceOver()
+        settle()
+        assertEquals(0, ma.sent("player_queues/next"))
+    }
+
     @Test fun nextIsForgottenOnceAnotherQueueIsPicked() = heldUp {
         player.seekToNextMediaItem()
         player.seekToNextMediaItem()

@@ -24,6 +24,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -102,11 +103,20 @@ class MusicAssistantPlayer(
     /** A change to the speaker's queue on its way there. */
     private class Edit(val job: Job, val removal: Boolean)
     private val edits = ArrayList<Edit>()
-    /** The last skip or song picked, if it's still on its way (see [afterEdits]), and how many presses there have been. */
-    private var skip: Job? = null
+    /** A skip or a song picked, on its way to the speaker (see [afterEdits]). [sending]: past its wait. */
+    private class Skip(val needs: Boolean, val earlier: Skip?) {
+        lateinit var job: Job
+        var sending = false
+        /** Not to be made after all, nor any it waits for. */
+        var dropped = false
+            set(value) {
+                field = value
+                earlier?.takeIf { value && it.job.isActive }?.dropped = true
+            }
+    }
+    /** The last of them, and how many presses there have been. */
+    private var skip: Skip? = null
     private var presses = 0
-    /** Goes up as another queue takes the place of this one. */
-    private var queueNumber = 0
 
     /** The songs handed over, as sent and as the phone had them, to show them as themselves. */
     private val handed = ArrayList<Pair<CastMedia, MediaItem>>()
@@ -246,7 +256,7 @@ class MusicAssistantPlayer(
 
     private fun cancelPendingEdits() {
         // First: a press waiting for these goes on as they end, and was meant for the queue that's going.
-        queueNumber++
+        skip?.dropped = true
         edits.forEach { it.job.cancel() }
         edits.clear()
     }
@@ -589,22 +599,39 @@ class MusicAssistantPlayer(
     }
 
     /**
-     * Runs [block] once the changes on their way to the speaker's queue are done. While songs are
-     * still being handed over, which those wait for, only for a moment, unless it [needs] them: a
-     * press isn't held up by a slow hand-off. Presses keep their order. One [from] a song isn't
-     * made once the speaker has moved on from it by itself.
+     * Runs [block], a skip or a song picked, once the changes on their way to the speaker's queue
+     * are done. While songs are still being handed over, which those wait for, only for a moment,
+     * unless it [needs] them: a press isn't held up by a slow hand-off. Presses keep their order,
+     * but a song [picked] takes the place of those still waiting. Once the speaker has moved on by
+     * itself [from] the song it was pressed on, [moved] is done instead.
      */
-    private fun afterEdits(needs: Boolean = false, from: String? = null, block: suspend () -> Unit): ListenableFuture<*> {
+    private fun afterEdits(
+        needs: Boolean = false,
+        picked: Boolean = false,
+        from: String? = null,
+        moved: suspend () -> Unit = {},
+        block: suspend () -> Unit,
+    ): ListenableFuture<*> {
         presses++
-        val before = edits.map { it.job } + listOfNotNull(skip?.takeIf { it.isActive })
-        val patient = needs || handing?.isActive != true
-        val queue = queueNumber
-        val job = scope.async {
+        if (picked) skip?.dropped = true
+        val earlier = skip?.takeIf { it.job.isActive && !it.dropped }
+        val before = edits.map { it.job } + listOfNotNull(earlier?.job)
+        val mine = Skip(needs || earlier?.needs == true, earlier)
+        val patient = mine.needs || handing?.isActive != true
+        val shown = pendingSeek
+        mine.job = scope.async(start = CoroutineStart.LAZY) {
             if (patient) before.joinAll() else withTimeoutOrNull(EDITS_WAIT_MS) { before.joinAll() }
-            if (queue == queueNumber && (from == null || from == ma.queue.value.itemId)) block()
+            if (mine.dropped) return@async
+            mine.sending = true
+            if (from == null || from == ma.queue.value.itemId) return@async block()
+            // Not shown there any longer: the speaker says where it is.
+            if (pendingSeek === shown) pendingSeek = null
+            moved()
+            invalidateState()
         }
-        skip = job
-        return run { job.join() }
+        skip = mine
+        mine.job.start()
+        return run { mine.job.join() }
     }
 
     /** Whether the speaker is playing, or has been asked to and will be. */
@@ -627,16 +654,17 @@ class MusicAssistantPlayer(
         pendingPlayUntil = SystemClock.elapsedRealtime() + CONFIRM_MS
         refreshLater()
         val press = ++presses
-        val held = skip?.takeIf { it.isActive }
-        val queue = queueNumber
+        val held = skip?.takeIf { it.job.isActive && !it.dropped }
         return run {
-            if (!playWhenReady) ma.pause()
-            // A skip pressed before this and still waiting starts the speaker: stopped again after it.
-            held?.join()
-            if (queue != queueNumber) return@run
             if (playWhenReady) {
-                if (held == null || !ma.queue.value.playing) ma.play()
-            } else if (held != null && press == presses) ma.pause()
+                // A skip under way starts the speaker itself; told to play too, it would start the song over.
+                if (held?.sending != true) ma.play()
+                return@run
+            }
+            ma.pause()
+            // One pressed before this and still waiting does too: stopped again after it.
+            held?.job?.join()
+            if (held?.dropped == false && press == presses) ma.pause()
         }
     }
 
@@ -660,26 +688,29 @@ class MusicAssistantPlayer(
         val current = currentMediaItemIndex
         val playing = willPlay()
         val now = SystemClock.elapsedRealtime()
-        val held = skip?.takeIf { it.isActive }
-        val queue = queueNumber
-        // Where Next goes on from; not known while an earlier press is on its way.
+        val held = skip?.takeIf { it.job.isActive && !it.dropped }
+        val press = presses
+        // Where a skip goes on from; not known while an earlier press is on its way.
         val from = ma.queue.value.itemId.takeIf { held == null && pendingSeek == null }
         pendingSeek = row.id?.let { PendingSeek(it, position, ma.queue.value.itemId, now + CONFIRM_MS) }
         refreshLater()
         return when {
             // Paused: moved without starting it, as Music Assistant's seek would.
             mediaItemIndex == current -> run {
-                held?.join()
-                if (queue != queueNumber) return@run
-                if (playing) ma.seek(position) else ma.cue(position)
+                held?.job?.join()
+                if (held?.dropped == true) return@run
+                // A skip before it started the speaker, unless it was paused since.
+                if (playing || (held != null && press == presses)) ma.seek(position) else ma.cue(position)
             }
             seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> afterEdits(from = from) { ma.next() }
-            seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> afterEdits { ma.previous() }
+            seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> afterEdits(
+                from = from, moved = { row.id?.let { ma.playItem(it, position) } },
+            ) { ma.previous() }
             else -> {
                 // Picked from the queue: it starts there, paused or not.
                 pendingPlay = true
                 pendingPlayUntil = now + CONFIRM_MS
-                afterEdits(needs = row.id == null) { idOf(row)?.let { ma.playItem(it, position) } ?: Log.w(TAG, "the song picked isn't in the speaker's queue") }
+                afterEdits(needs = row.id == null, picked = true) { idOf(row)?.let { ma.playItem(it, position) } ?: Log.w(TAG, "the song picked isn't in the speaker's queue") }
             }
         }
     }
@@ -830,7 +861,8 @@ class MusicAssistantPlayer(
         }
         val rows = (fromIndex until toIndex).mapNotNull(::rowAt)
         // The speaker keeps the ones it has played, so the phone does too.
-        editPhone(rows.drop((currentMediaItemIndex - fromIndex).coerceIn(0, rows.size)).map { it.item }, emptyList(), null)
+        val played = ma.items.value.map { it.id }.takeIf { ma.queue.value.itemId in it }.orEmpty().takeWhile { it != ma.queue.value.itemId }
+        editPhone(rows.filter { it.id !in played }.map { it.item }, emptyList(), null)
         return edit(removal = rows.all { it.id != null }) { rows.forEach { row -> idOf(row)?.let { takeOut(it, row.item) } } }
     }
 
