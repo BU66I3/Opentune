@@ -248,6 +248,9 @@ class PodcastRestoreTest {
         heardElsewhere(2_500_000)
         Podcasts.placePicked(episode.videoId)
         assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))
+        // Dragged back to the start there, which isn't a place to resume from but is where it is.
+        heardElsewhere(1)
+        assertEquals(1L, Podcasts.placeFromElsewhere(episode.videoId))
         heardElsewhere(2_600_000)
         Podcasts.savePosition(episode.videoId, 700_000, 3_600_000)
         assertEquals(null, Podcasts.placeFromElsewhere(episode.videoId))

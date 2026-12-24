@@ -22,7 +22,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
@@ -83,38 +82,46 @@ internal class PodcastSync(
 
     /** Other devices' parts, merged off the pool's event buffer (a full one drops events for every listener). */
     private val incoming = Channel<Incoming>(Channel.UNLIMITED)
-    /** [own]: this device's, from before. */
-    private data class Incoming(val data: PodcastBackup, val own: Boolean)
+    /** [own]: this device's, from before. [replay]: from a relay still sending back what it holds. */
+    private data class Incoming(val data: PodcastBackup, val own: Boolean, val replay: Boolean)
     private val received = AtomicLong(0L)
     private val merged = MutableStateFlow(0L)
     /** Goes up when a merge changed what this device should have on the relays, with no change made here to say so. */
     private val remade = MutableStateFlow(0L)
+    /**
+     * The library was empty as this sync started, without even an unfollow: a new device, or one
+     * whose library was lost. What the relays have yet to send back may be all that's left of it.
+     */
+    @Volatile private var lost = false
 
-    private fun receive(part: PodcastPart) {
+    private fun receive(part: PodcastPart, replay: Boolean) {
         // Empty replacement parts clear relay storage, never the listener's library.
         if (part.data == PodcastBackup()) return
         received.incrementAndGet()
-        incoming.trySend(Incoming(part.data.checkedShared(), part.device == myId))
+        incoming.trySend(Incoming(part.data.checkedShared(), part.device == myId, replay))
     }
 
     private suspend fun mergeAll() {
-        for ((data, own) in incoming) {
+        for ((data, own, replay) in incoming) {
             val before = snapshot()
             merge(data)
             val after = snapshot()
-            // Back from the relays after the library here was lost, or a show another device
+            // Back from the relays after the library here was lost (another device's copy of it may
+            // come first, and leave nothing to change for this one's own), or a show another device
             // unfollowed, whose address may be private (its episodes hold it too, followed here or
             // not): the parts on the relays follow.
-            if (after != before && (own || after.lacksSharedOf(before))) remade.update { it + 1 }
+            if (after != before && (own || (lost && replay) || after.lacksSharedOf(before))) remade.update { it + 1 }
             merged.update { it + 1 }
         }
     }
 
-    /** Whether a show or episode [before] shared is gone. */
+    /** Whether a show [before] had, or an episode it shared, is one of an unfollow now. Rows past the cap on history don't count. */
     private fun PodcastBackup.lacksSharedOf(before: PodcastBackup): Boolean {
         val shows = shows.mapTo(HashSet()) { it.browseId }
-        val episodes = sharedProgress().mapTo(HashSet()) { it.episode.videoId }
-        return before.shows.any { it.browseId !in shows } || before.sharedProgress().any { it.episode.videoId !in episodes }
+        if (before.shows.any { it.browseId !in shows }) return true
+        if (removedAt == before.removedAt) return false
+        val left = copy(progress = before.progress).sharedProgress()
+        return left.size < before.sharedProgress().size
     }
 
     fun start(scope: CoroutineScope) {
@@ -127,7 +134,7 @@ internal class PodcastSync(
                 val part = mail.open(event, checked = false) ?: return@collect
                 currentCoroutineContext().ensureActive()
                 if (part.device != myId) {
-                    receive(part)
+                    receive(part, replay = false)
                 } else {
                     // From one of the relays, it can't be said which: none is taken to hold more than this.
                     replayed(null, part, event)
@@ -149,7 +156,7 @@ internal class PodcastSync(
                             currentCoroutineContext().ensureActive()
                             // This device's own too: merged by date they change nothing, unless the library
                             // here was lost.
-                            part?.let(::receive)
+                            part?.let { receive(it, replay = links.value[link.url]?.caught != true) }
                             part?.takeIf { it.device == myId }.also { opened[id] = it }
                         }
                         currentCoroutineContext().ensureActive()
@@ -179,6 +186,7 @@ internal class PodcastSync(
             ready()
             // Parts noted while the library was read (see [ready]) count too.
             published.update { it + cleanup?.knownIndices().orEmpty() }
+            lost = snapshot() == PodcastBackup()
             launch { mergeAll() }
             serveAll()
         }
@@ -299,7 +307,8 @@ internal class PodcastSync(
 
     /** Keeps the relay [url] up to date for as long as this connection to it lasts. */
     private suspend fun serve(url: String) {
-        withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
+        // Sent before a slow relay is done, an empty library's parts would replace the good ones there.
+        if (lost) caughtUp(url) else withTimeoutOrNull(replayWaitMs) { caughtUp(url) }
         val waits = retries.getOrPut(url) { ConcurrentHashMap() }
         waits.values.removeAll { it.unanswered }
         var refreshed = Long.MIN_VALUE
@@ -317,16 +326,8 @@ internal class PodcastSync(
             val revision = changes.value
             val tick = playing.value
             val made = remade.value
-            // Before the library is read below: what came back is in it.
-            val whole = url == LOCAL || links.value[url]?.caught == true && merged.value >= received.get()
             val parts = partsFor(revision, tick, made, refreshed)
             val sharedFrom = published.value
-            // Nothing here at all, not even an unfollow, but parts out there: the library was lost,
-            // and what this relay has yet to send back may be all that's left of it.
-            if (!whole && parts.isNotEmpty() && parts.all { it.data == PodcastBackup() }) {
-                merge(changes.filter { it != revision }, remade.filter { it != made }, flow { caughtUp(url); emit(0L) }).first()
-                continue
-            }
             // A changed part (above all an empty replacement) can go at once.
             waits.entries.removeAll { (index, wait) -> parts.none { it.index == index && it.data == wait.data } }
             val open = url == LOCAL || url in transport.reachable()

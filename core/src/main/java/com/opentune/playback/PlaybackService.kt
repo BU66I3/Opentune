@@ -1775,9 +1775,8 @@ class PlaybackService : MediaLibraryService() {
             .filter { local.getMediaItemAt(it).mediaId == current.mediaId }
             .minByOrNull { kotlin.math.abs(it - local.currentMediaItemIndex) }
         if (here != null) {
-            // A speaker that never got going has no place to give.
-            if (position <= 0) keepPlace(current.mediaId)
-            local.seekTo(here, position)
+            // A speaker that never got going has no place to give: the phone's own stands.
+            if (position > 0 || here != local.currentMediaItemIndex) local.seekTo(here, position)
         } else {
             val playable = songs.filter { it.localConfiguration != null }
             local.setMediaItems(playable, playable.indexOf(current).coerceAtLeast(0), position)
@@ -1923,7 +1922,9 @@ class PlaybackService : MediaLibraryService() {
             }
             watchSegments(mediaItem)
             // A podcast episode, or anything else much longer than a song, picks up where it was left.
-            if (mediaItem != null && !CarLibrary.hasExplicitEpisodeStart(mediaItem, reason)) {
+            // On another stream it goes on where it is: whoever swapped it seeks there.
+            val swapped = mediaItem != null && mediaItem.mediaId == keptPlace?.first
+            if (mediaItem != null && !swapped && !CarLibrary.hasExplicitEpisodeStart(mediaItem, reason)) {
                 val id = mediaItem.mediaId
                 val at = com.opentune.data.audiobooks.Audiobooks.resumeAt(id) ?: Podcasts.resumeAt(id)
                 ?: com.opentune.data.library.ResumePoints.resumeAt(id)
@@ -1931,7 +1932,7 @@ class PlaybackService : MediaLibraryService() {
             }
             // Started at the place just looked up, or at one asked for (handed over from another
             // device): either way it stands.
-            if (mediaItem?.mediaId != keepingPlace) {
+            if (!swapped) {
                 restoredEpisode = null
                 mediaItem?.mediaId?.let(Podcasts::placePicked)
             }
@@ -2261,7 +2262,7 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun episodeMoved(from: Player.PositionInfo, to: Player.PositionInfo) {
         val id = to.mediaItem?.mediaId ?: return
-        if (id == keepingPlace) return
+        if (keptPlace?.let { (kept, at) -> kept == id && kotlin.math.abs(to.positionMs - at) < SAME_PLACE_MS } == true) return
         if (from.mediaItem?.mediaId == id && kotlin.math.abs(to.positionMs - from.positionMs) < SAME_PLACE_MS) return
         restoredEpisode = null
         Podcasts.placePicked(id)
@@ -2272,22 +2273,18 @@ class PlaybackService : MediaLibraryService() {
         }
     }
 
-    /** The item whose seeks and transitions are the app's own for now (see [keepPlace]). */
-    private var keepingPlace: String? = null
-
     /**
-     * What happens to [id] until this turn of the main thread is over is the app's doing, not a
-     * place the listener picked. The player tells of it within that turn, though maybe not at once.
+     * The item being put on another stream, and where it was: its transition and the seek back
+     * there are the app's own, not a place the listener picked.
      */
-    private fun keepPlace(id: String) {
-        keepingPlace = id
-        scope.launch(Dispatchers.Main) { keepingPlace = null }
-    }
+    private var keptPlace: Pair<String, Long>? = null
 
-    /** Puts the item at [index] on another stream. That drops it to its start: the caller seeks it back. */
+    /** Puts the playing item, at [index], on another stream. That drops it to its start: the caller seeks it back. */
     private fun Player.swapStream(index: Int, item: MediaItem) {
-        keepPlace(item.mediaId)
+        keptPlace = item.mediaId to currentPosition
         replaceMediaItem(index, item)
+        // The player tells of the swap and the seek within this turn of the main thread, though maybe not at once.
+        scope.launch(Dispatchers.Main) { keptPlace = null }
     }
 
     /** Keeps a podcast episode's place, or that of anything as long as one, so it resumes there. */

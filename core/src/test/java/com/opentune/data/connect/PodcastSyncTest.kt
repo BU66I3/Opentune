@@ -657,26 +657,80 @@ class PodcastSyncTest {
         }
     }
 
-    // The library here was lost, and the relay takes its time: its parts aren't emptied meanwhile.
-    @Test fun aSlowRelaysPartsAreNotEmptiedByALostLibrary() = runBlocking {
+    // The library here was lost, and a relay takes its time: nothing goes over the parts it has yet
+    // to send back, whatever came first or was followed here meanwhile.
+    @Test fun aSlowRelaysPartsAreNotReplacedByALostLibrary() = runBlocking {
         val library = MutableStateFlow(PodcastBackup())
         val changes = MutableStateFlow(0L)
-        val pool = Relays("a")
+        val whole = followed.copy(progress = listOf(played))
+        val parts = PodcastMail.parts("phone", whole)
+        val pool = Relays("slow")
         val sync = PodcastSync(mail, "phone", pool, changes, { library.value },
             { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0, replayWaitMs = 20)
         sync.start(this)
         try {
             withTimeout(5000) {
                 pool.connected.value = 1
-                pool.links.emit(RelayLink.Opened("a"))
-                val parts = PodcastMail.parts("phone", followed.copy(progress = listOf(played)))
-                // Known to hold something, though nothing of use: it would be emptied. The rest is still to come.
-                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("phone", 0, PodcastBackup(progress = listOf(played.copy(updatedAt = Long.MAX_VALUE)))), 40)))
+                pool.links.emit(RelayLink.Opened("slow"))
+                pool.links.emit(RelayLink.Stored("slow", mail.event(parts[0], 50)))
                 pool.quiet(100)
-                parts.forEach { pool.links.emit(RelayLink.Stored("a", mail.event(it, 50))) }
-                pool.links.emit(RelayLink.CaughtUp("a"))
+                changes.value++
+                pool.quiet(60)
+                pool.links.emit(RelayLink.Stored("slow", mail.event(parts[1], 50)))
+                pool.links.emit(RelayLink.CaughtUp("slow"))
                 pool.quiet(100)
-                assertEquals(followed.shows, library.value.shows)
+                assertEquals(whole, library.value)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // Another device's copy of the lost library came first: this one's own then changes nothing,
+    // but the empty parts made for an earlier relay mustn't go out.
+    @Test fun aLibraryBackFromAnotherDevicesPartsKeepsThisOnesToo() = runBlocking {
+        val library = MutableStateFlow(PodcastBackup())
+        val whole = followed.copy(progress = listOf(played))
+        val pool = Relays("empty", "slow")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
+            { library.value = library.value.mergedWith(it) }, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connected.value = 2
+                pool.links.emit(RelayLink.Opened("empty"))
+                pool.links.emit(RelayLink.Opened("slow"))
+                pool.links.emit(RelayLink.CaughtUp("empty"))
+                pool.quiet(60)
+                for (device in listOf("tablet", "phone")) PodcastMail.parts(device, whole).forEach {
+                    pool.links.emit(RelayLink.Stored("slow", mail.event(it, 50)))
+                }
+                pool.links.emit(RelayLink.CaughtUp("slow"))
+                val sent = List(2) { pool.sent.receive() }
+                assertEquals(setOf("empty" to 0, "empty" to 1), sent.map { it.first to it.second }.toSet())
+                pool.quiet(100)
+                assertEquals(whole, library.value)
+            }
+        } finally {
+            sync.stop()
+        }
+    }
+
+    // A full history drops its oldest row for each new one: no reason to send every part again.
+    @Test fun aRowPushedOutOfAFullHistoryIsNoUnfollow() = runBlocking {
+        val library = MutableStateFlow(followed.copy(progress = listOf(played)))
+        val pool = Relays("a")
+        val sync = PodcastSync(mail, "phone", pool, MutableStateFlow(0L), { library.value },
+            { library.value = library.value.copy(progress = it.progress) }, interval = 5, pace = 0)
+        sync.start(this)
+        try {
+            withTimeout(5000) {
+                pool.connect()
+                repeat(2) { pool.sent.receive() }
+                val other = played.copy(episode = PodcastEpisode("newer", "Newer", show.title), updatedAt = 200)
+                pool.links.emit(RelayLink.Stored("a", mail.event(PodcastPart("other", 0, PodcastBackup(progress = listOf(other))), 60)))
+                pool.quiet(100)
+                assertEquals(listOf(other), library.value.progress)
             }
         } finally {
             sync.stop()
