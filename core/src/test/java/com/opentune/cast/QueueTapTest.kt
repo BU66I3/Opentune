@@ -468,14 +468,25 @@ class QueueTapTest {
     @Test fun nextDoesNotWaitForSongsStillGoingOver() {
         val names = ('a'..'z').map { "s$it" } + listOf("ta", "tb", "tc", "td")
         casting(*names.map { it to CONTEXT }.toTypedArray(), arrived = false) {
-            ma.slow = { if (it == "player_queues/play_media") 3_000 else 0 }
+            ma.slow = { if (it == "player_queues/play_media") 9_000 else 0 }
             waitUntil { ma.state == "playing" && shown() == listOf("sa") }
             player.addMediaItem(1, song("x", USER))
             player.seekToNextMediaItem()
-            waitUntil(1_500) { ma.sent("player_queues/next") > 0 }
+            settle(200)
+            assertEquals("a moment's grace first, for the edit", 0, ma.sent("player_queues/next"))
+            ShadowLooper.idleMainLooper(MusicAssistantPlayer.EDITS_WAIT_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+            waitUntil(2_000) { ma.sent("player_queues/next") > 0 }
             assertEquals(1, ma.sent("player_queues/next"))
             assertTrue(ma.items.size < names.size)
         }
+    }
+
+    @Test fun playedSongsPutBackAreNotPlayedAgain() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
+        tap(1)
+        waitUntil { ma.playing() == "b" && player.currentMediaItemIndex == 1 }
+        player.addMediaItem(0, song("a", CONTEXT))
+        settle()
+        assertEquals(listOf("a", "b", "c"), ma.songs())
     }
 
     @Test fun aPlayedSongDraggedAheadGoesToTheSpeaker() = casting(

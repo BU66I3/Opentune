@@ -582,13 +582,15 @@ class MusicAssistantPlayer(
     }
 
     /**
-     * Runs [block] once the changes on their way to the speaker's queue are done; at once while songs
-     * are still being handed over, unless it [needs] them: the changes wait for all of those.
+     * Runs [block] once the changes on their way to the speaker's queue are done. While songs are
+     * still being handed over, which those wait for, only for a moment, unless it [needs] them: a
+     * press isn't held up by a slow hand-off.
      */
     private fun afterEdits(needs: Boolean = false, block: suspend () -> Unit): ListenableFuture<*> {
-        val before = if (needs || handing?.isActive != true) edits.map { it.job } else emptyList()
+        val before = edits.map { it.job }
+        val patient = needs || handing?.isActive != true
         return run {
-            before.joinAll()
+            if (patient) before.joinAll() else withTimeoutOrNull(EDITS_WAIT_MS) { before.joinAll() }
             block()
         }
     }
@@ -707,6 +709,13 @@ class MusicAssistantPlayer(
                 return Futures.immediateVoidFuture()
             }
             return editHandedOver { insert(additions, l.items.drop(at), next = at == l.index + 1) }
+        }
+        // Songs already played put back in front (Up next laid out again): the speaker never let them
+        // go, and would play them again as the next ones.
+        if (index <= currentMediaItemIndex) {
+            val played = (0 until currentMediaItemIndex).mapTo(hashSetOf()) { getMediaItemAt(it).mediaId } +
+                ma.items.value.takeWhile { it.id != ma.queue.value.itemId }.map { mediaItemOf(it).mediaId }
+            if (additions.all { it.mediaId in played }) return Futures.immediateVoidFuture()
         }
         val next = index <= currentMediaItemIndex + 1
         val anchor = if (next) null else rowAt(index)
@@ -909,6 +918,8 @@ class MusicAssistantPlayer(
         /** How often, and how far apart, the speaker's queue is read again when it can't be. */
         const val READ_TRIES = 3
         const val READ_GAP_MS = 500L
+        /** How long a press waits for changes to the queue that wait for a hand-off. */
+        const val EDITS_WAIT_MS = 3_000L
 
         val DEVICE: DeviceInfo = DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(100).build()
 

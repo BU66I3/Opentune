@@ -742,6 +742,7 @@ class MusicAssistant(
     /** Adds [batch] at the end of the queue; false if nothing more should go. */
     private suspend fun queueUp(batch: List<CastMedia>): Boolean {
         val count = _queue.value.count
+        val taken = takenOut.get()
         return try {
             send(batch, "add")
             true
@@ -751,7 +752,8 @@ class MusicAssistant(
             if (e is MaException && e.timedOut) {
                 // Maybe still being added: the next batch waits for these, so they stay in order.
                 Log.w(TAG, "$name is slow to queue ${batch.size} songs; waiting for them")
-                arrives { it.count > count }
+                // Songs taken out meanwhile would hide them from the count.
+                arrives { it.count + takenOut.get() - taken > count }
             } else {
                 Log.w(TAG, "couldn't queue ${batch.size} songs on $name: ${e.message}")
                 if (e is MaException && e.signIn) gone()
@@ -950,7 +952,13 @@ class MusicAssistant(
     }
 
     /** Takes the queue's song [itemId] out. */
-    suspend fun remove(itemId: String) = command { queue("player_queues/delete_item", JSONObject().put("item_id_or_index", itemId)) }
+    suspend fun remove(itemId: String) = command {
+        queue("player_queues/delete_item", JSONObject().put("item_id_or_index", itemId))
+        takenOut.incrementAndGet()
+    }
+
+    /** How many songs have been taken out of the queue from here. */
+    private val takenOut = java.util.concurrent.atomic.AtomicInteger()
 
     /** Moves the queue's song [itemId] [shift] places (later in the queue for more than 0). */
     suspend fun move(itemId: String, shift: Int) = command {
