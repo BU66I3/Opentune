@@ -92,6 +92,13 @@ class QueueTapTest {
         override fun release() = Unit
 
         fun songs() = items.map { nameOf(it.uri) }
+        var shuffled = false
+        fun shuffleTail() {
+            shuffled = true
+            java.util.Collections.swap(items, 1, 2)
+            tell("queue_updated")
+            tell("queue_items_updated")
+        }
         fun extendQueue(size: Int, playingAt: Int) {
             items.addAll((items.size until size).map { Item("extra$it", "ytmusic://track/extra$it") })
             say(items[playingAt])
@@ -103,7 +110,7 @@ class QueueTapTest {
         private fun nameOf(uri: String) = uri.substringAfterLast('/').substringBefore('0')
 
         private fun queueJson() = JSONObject()
-            .put("queue_id", "media_player.kitchen").put("state", state).put("repeat_mode", "all").put("items", items.size)
+            .put("queue_id", "media_player.kitchen").put("state", state).put("repeat_mode", "all").put("shuffle_enabled", shuffled).put("items", items.size)
             .put("current_index", items.indexOf(current)).put("elapsed_time", 5.0).put("elapsed_time_last_updated", System.currentTimeMillis() / 1000.0)
             .apply { current?.let { put("current_item", JSONObject().put("queue_item_id", it.id).put("name", it.uri).put("media_item", JSONObject().put("uri", it.uri))) } }
 
@@ -249,11 +256,7 @@ class QueueTapTest {
             session.player.repeatMode = Player.REPEAT_MODE_ALL
             session.player.setMediaItems(songs.map { (name, tier) -> song(name, tier) }, start, 0)
             ShadowLooper.idleMainLooper()
-            val kitchen = MusicAssistant("Kitchen", "media_player.kitchen", "media_player.kitchen", ma).also { runBlocking { it.attach() } }
-            @Suppress("UNCHECKED_CAST")
-            (Cast::class.java.getDeclaredField("_session").apply { isAccessible = true }.get(Cast) as MutableStateFlow<Cast.Session?>).value =
-                Cast.Session(CastTarget("ma:s:media_player.kitchen", "Kitchen", CastTarget.Kind.MUSIC_ASSISTANT, "127.0.0.1"), kitchen)
-            waitUntil { session.player is MusicAssistantPlayer }
+            connect(ma, session)
             val building = MediaController.Builder(context, session.token).buildAsync()
             waitUntil { building.isDone }
             controller = building.get()
@@ -290,6 +293,14 @@ class QueueTapTest {
         }
     }
 
+    private fun connect(ma: PretendQueue, session: MediaSession) {
+        val kitchen = MusicAssistant("Kitchen", "media_player.kitchen", "media_player.kitchen", ma).also { runBlocking { it.attach() } }
+        @Suppress("UNCHECKED_CAST")
+        (Cast::class.java.getDeclaredField("_session").apply { isAccessible = true }.get(Cast) as MutableStateFlow<Cast.Session?>).value =
+            Cast.Session(CastTarget("ma:s:media_player.kitchen", "Kitchen", CastTarget.Kind.MUSIC_ASSISTANT, "127.0.0.1"), kitchen)
+        waitUntil { session.player is MusicAssistantPlayer }
+    }
+
     private fun Casting.takeBack(): Player {
         player.pause()
         waitUntil { ma.state == "paused" }
@@ -297,6 +308,110 @@ class QueueTapTest {
         waitUntil { session.player !== player }
         assertTrue(session.player !== player)
         return session.player
+    }
+
+    private fun Casting.returned() = (player as MusicAssistantPlayer).queueForPhone()!!
+    private fun Casting.returnedNames() = returned().items.map { it.mediaId.substringBefore('0') }
+
+    @Test fun removedHistoryAndTailStayRemoved() {
+        val names = ('a'..'z').map { "s$it" } + ('a'..'z').map { "t$it" }
+        casting(*names.map { it to CONTEXT }.toTypedArray(), start = 1, arrived = false) {
+            player.removeMediaItem(51)
+            player.removeMediaItem(0)
+            waitUntil { ma.songs().size == 50 && !player.isLoading && shown().size == 50 }
+            settle()
+            assertEquals(names.drop(1).dropLast(1), returnedNames())
+        }
+    }
+
+    @Test fun pendingInsertReturnsOnce() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        ma.slow = { 500 }
+        player.addMediaItem(1, song("x", USER))
+        assertEquals(listOf("a", "x", "b"), returnedNames())
+    }
+
+    @Test fun takingBackTwicePreservesSkippedHistory() = casting(
+        "a" to CONTEXT, "tg:private" to USER, "d" to CONTEXT, "e" to CONTEXT, arrived = false,
+    ) {
+        waitUntil { shown() == listOf("a", "d", "e") }
+        tap(1)
+        waitUntil { player.currentMediaItemIndex == 1 }
+        val phone = takeBack()
+        assertEquals(2, phone.currentMediaItemIndex)
+        val second = PretendQueue()
+        connect(second, session)
+        session.player.play()
+        waitUntil { second.songs() == listOf("d", "e") && session.player.isPlaying }
+        session.player.pause()
+        waitUntil { second.state == "paused" }
+        Cast.disconnect()
+        waitUntil { session.player === phone }
+        phone.seekToDefaultPosition(3)
+        settle()
+        assertEquals(listOf("a", "tg:private", "d", "e"), phone.names())
+    }
+
+    @Test fun pendingRemovalAndInsertKeepSkippedRowOnce() = casting(
+        "a" to CONTEXT, "tg:private" to USER, "b" to CONTEXT, "c" to CONTEXT, arrived = false,
+    ) {
+        waitUntil { shown() == listOf("a", "b", "c") }
+        ma.slow = { 500 }
+        player.removeMediaItem(2)
+        player.addMediaItem(1, song("x", USER))
+        assertEquals(listOf("a", "x", "tg:private", "b"), returnedNames())
+    }
+
+    @Test fun aRejectedAdditionStaysOnThePhone() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        player.addMediaItem(song("tg:private", USER))
+        settle()
+        assertEquals(listOf("a", "b", "tg:private"), returnedNames())
+    }
+
+    @Test fun earlyHandoffEditsStayOnThePhone() = casting("a" to CONTEXT, "b" to CONTEXT, arrived = false) {
+        ma.slow = { if (it == "player_queues/play_media") 2000 else 0 }
+        waitUntil { shown() == listOf("a") }
+        player.addMediaItem(1, song("x", USER))
+        assertEquals(listOf("a", "x", "b"), returnedNames())
+    }
+
+    @Test fun offPageReceiptsAreNotRemovals() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        ma.extendQueue(900, playingAt = 250)
+        waitUntil { player.mediaItemCount == 500 }
+        assertEquals(listOf("a", "b"), returnedNames().take(2))
+    }
+
+    @Test fun twoInsertsBeforeASkippedSongKeepTheirOrder() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "tg:skip" to CONTEXT, "c" to CONTEXT, arrived = false,
+    ) {
+        player.addMediaItem(2, song("x", USER))
+        player.addMediaItem(2, song("y", USER))
+        waitUntil { ma.items.size == 5 && ma.songs()[2] == "y" }
+        assertEquals(listOf("a", "b", "y", "x", "c"), ma.songs())
+        assertEquals(listOf("a", "b", "y", "x", "tg:skip", "c"), returnedNames())
+    }
+
+    @Test fun shuffledSpeakerDoesNotOverwritePhoneOrder() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
+        ma.shuffleTail()
+        waitUntil { shown() == listOf("a", "c", "b") && player.shuffleModeEnabled }
+        assertEquals(listOf("a", "c", "b"), shown())
+        assertEquals(listOf("a", "b", "c"), returnedNames())
+    }
+
+    @Test fun replacedDetailsDuringPreparationKeepOneOccurrence() = casting("a" to CONTEXT, "b" to CONTEXT, arrived = false) {
+        player.replaceMediaItem(1, song("b", USER))
+        waitUntil { ma.items.size == 2 && shown().size == 2 }
+        settle()
+        assertEquals(listOf("a", "b"), returnedNames())
+        assertEquals(USER, returned().items.last().queueTier)
+    }
+
+    @Test fun movePastSkippedSongUsesSpeakerDistance() = casting(
+        "a" to CONTEXT, "b" to CONTEXT, "tg:skip" to CONTEXT, "c" to CONTEXT, "d" to CONTEXT, arrived = false,
+    ) {
+        player.moveMediaItem(1, 3)
+        waitUntil { ma.sent("player_queues/move_item") > 0 }
+        settle()
+        assertEquals(listOf("a", "c", "b", "d"), ma.songs())
     }
 
     @Test fun insertBeforeAutoplayAndTakeEditsBack() = casting("a" to CONTEXT, "b" to USER, "c" to AUTOPLAY, "d" to AUTOPLAY) {
@@ -398,6 +513,8 @@ class QueueTapTest {
         player.addMediaItem(2, song("x", USER))
         waitUntil { ma.songs() == listOf("a", "b", "x", "c") }
         assertEquals(listOf("a", "b", "x", "c"), ma.songs())
+        settle()
+        assertEquals(listOf("a", "b", "x", "tg:skipped", "c"), returnedNames())
     }
 
     @Test fun insertBeforeARowInAPagedQueue() = casting("a" to CONTEXT, "b" to CONTEXT) {

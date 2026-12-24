@@ -1787,7 +1787,8 @@ class PlaybackService : MediaLibraryService() {
             if (here != null) local.seekTo(here, position)
             else local.setMediaItems(songs.filter { it.localConfiguration != null }, songs.take(at).count { it.localConfiguration != null }, position)
         }
-        skippedOnSpeaker.clear()
+        // A second handoff may start after a previously skipped user song.
+        skippedOnSpeaker.removeAll { saved -> (0 until local.mediaItemCount).none { local.getMediaItemAt(it) === saved } }
         returned?.skipped?.forEach { index ->
             val item = local.getMediaItemAt(index)
             if (item.queueTier == QueueTier.USER) skippedOnSpeaker.add(item)
