@@ -55,16 +55,16 @@ internal suspend fun alignFollower(
  * states ([state]). Buffering the app or the listener caused doesn't count: a start, a seek ([moved]),
  * the player prepared again, or a stop within [settleMs] of playing on from one of those.
  */
-internal class ShortStalls(private val most: Int, private val settleMs: Long, private val clock: () -> Long) {
+internal class ShortStalls(private val most: Int, private val withinMs: Long, private val settleMs: Long, private val clock: () -> Long) {
     private var stream: String? = null
-    private var times = 0
+    private var stops = emptyList<Long>()
     private var movedAt = 0L
     private var last = Player.STATE_IDLE
     private var dry = false
 
-    fun moved() { movedAt = clock() }
+    fun moved() { movedAt = clock(); dry = false }
 
-    fun clear() { times = 0 }
+    fun clear() { stops = emptyList() }
 
     /** [stream] is the better stream playing, null for none to count. True once it has run dry too often to stay on. */
     fun state(now: Int, playing: Boolean, stream: String?): Boolean {
@@ -72,9 +72,10 @@ internal class ShortStalls(private val most: Int, private val settleMs: Long, pr
         dry = now == Player.STATE_BUFFERING && last == Player.STATE_READY && playing && clock() - movedAt > settleMs
         last = now
         if (!dry || stream == null) return false
-        times = if (stream == this.stream) times + 1 else 1
+        val at = clock()
+        stops = (if (stream == this.stream) stops.filter { at - it < withinMs } else emptyList()) + at
         this.stream = stream
-        return times >= most
+        return stops.size >= most
     }
 }
 

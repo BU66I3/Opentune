@@ -190,7 +190,7 @@ class UpgradeHandoffTest {
     /** The better stream of a song as the player tells of it, on a clock of its own. */
     private class Playing {
         var now = 100_000L
-        val stalls = ShortStalls(most = 3, settleMs = 2_000) { now }
+        val stalls = ShortStalls(most = 3, withinMs = 300_000, settleMs = 2_000) { now }
         fun state(state: Int, stream: String? = "flac") = stalls.state(state, playing = true, stream)
         fun plays(ms: Long = 10_000) { state(Player.STATE_READY); now += ms }
         /** Runs dry for a second, then plays on. */
@@ -208,6 +208,11 @@ class UpgradeHandoffTest {
         assertFalse(song.stops(null))
     }
 
+    @Test fun stopsFarApartAreNoTrouble() {
+        val mix = Playing().start()
+        repeat(6) { assertFalse(mix.stops()); mix.now += 200_000 }
+    }
+
     @Test fun bufferingAfterASeekOrAReconnectIsNotAStop() {
         val song = Playing().start()
         repeat(5) {
@@ -221,6 +226,12 @@ class UpgradeHandoffTest {
             assertFalse(song.state(Player.STATE_BUFFERING)); song.now += 1_000
             song.plays()
         }
+        // A seek made while it's stopped: the stop just after it plays on is the seek's too.
+        assertFalse(song.state(Player.STATE_BUFFERING))
+        song.stalls.moved(); song.now += 3_000
+        song.plays(500)
+        assertFalse(song.stops())
+        song.stalls.clear()
         // A seek within what's loaded doesn't hide a real stop later.
         song.stalls.moved(); song.now += 5_000
         assertEquals(listOf(false, false, true), List(3) { song.stops() })
