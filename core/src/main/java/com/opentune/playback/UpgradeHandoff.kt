@@ -48,6 +48,21 @@ internal suspend fun alignFollower(
     return drift()?.let(::upgradeAlignment) ?: UpgradeAlignment.SEEK
 }
 
+/** Counts how often one song's better stream stopped to buffer for a moment. */
+internal class ShortStalls(private val most: Int) {
+    private var song = ""
+    private var times = 0
+
+    /** Counts one more for [mediaId]; true once it has stopped too often to stay on that stream. */
+    fun add(mediaId: String): Boolean {
+        times = if (song == mediaId) times + 1 else 1
+        song = mediaId
+        return times >= most
+    }
+
+    fun clear() { song = ""; times = 0 }
+}
+
 internal suspend fun performUpgradeHandoff(
     bridge: suspend () -> UpgradeBridgeResult,
     stillCurrent: () -> Boolean,

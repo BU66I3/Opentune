@@ -185,4 +185,13 @@ class UpgradeHandoffTest {
             }
         }
     }
+
+    @Test fun aSongThatKeepsStoppingBrieflyLeavesItsBetterStream() {
+        val stops = ShortStalls(most = 3)
+        assertEquals(listOf(false, false, true), List(3) { stops.add("one") })
+        // Another song starts from nothing.
+        assertFalse(stops.add("two"))
+        stops.add("two"); stops.clear()
+        assertFalse(stops.add("two"))
+    }
 }

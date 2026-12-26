@@ -1956,6 +1956,10 @@ class PlaybackService : MediaLibraryService() {
             healVideoMode()
         }
 
+        override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+            if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) soughtAt = SystemClock.elapsedRealtime()
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             localPlaying = isPlaying
             publishSongPlaying()
@@ -2717,6 +2721,7 @@ class PlaybackService : MediaLibraryService() {
             revertHold = revertHold - id
         }
         if (id != stalls.first || asked) { stalls = "" to 0; tooSlowFor = null }
+        if (asked) shortStalls.clear()
         if (id == tooSlowFor) return
         // Video mode is a rendition the user picked: upgrading it away would
         // swap the picture out from under them mid-song. Its audio side
@@ -4682,11 +4687,17 @@ class PlaybackService : MediaLibraryService() {
      */
     private var tooSlowFor: String? = null
 
-    private fun noteStall(mediaId: String) {
+    /** Stops too short for [STALL_FALLBACK_MS], which cut the song in and out for as long as it played. */
+    private val shortStalls = ShortStalls(SHORT_STALLS_HOLD)
+
+    /** When the place in the song, or the song, was last moved: the player buffers after that by design. */
+    private var soughtAt = 0L
+
+    private fun noteStall(mediaId: String, tooOften: Boolean) {
         stalls = mediaId to (if (stalls.first == mediaId) stalls.second + 1 else 1)
-        if (stalls.second >= STALLS_HOLD) {
+        if (tooOften || stalls.second >= STALLS_HOLD) {
             tooSlowFor = mediaId
-            Log.i(TAG, "The better streams of $mediaId stalled ${stalls.second} times; it stays on the one it has")
+            Log.i(TAG, "The better streams of $mediaId kept stalling; it stays on the one it has")
         }
     }
 
@@ -4694,7 +4705,8 @@ class PlaybackService : MediaLibraryService() {
      * A better stream that stops to buffer mid-song and doesn't come back
      * within [STALL_FALLBACK_MS] goes back to the stream the song started on,
      * from where it stopped, the way a failed one does: a hi-res file over a
-     * weak connection shouldn't leave the music standing still.
+     * weak connection shouldn't leave the music standing still. One that keeps
+     * stopping for less goes back too, after [SHORT_STALLS_HOLD] stops.
      */
     private fun watchStall(state: Int) {
         stallJob?.cancel()
@@ -4706,11 +4718,14 @@ class PlaybackService : MediaLibraryService() {
         // Only mid-song: the start and a seek buffer by design.
         if (player.currentPosition < STALL_MIN_POSITION_MS) return
         val at = player.currentPosition
+        val ranDry = player.playWhenReady && SystemClock.elapsedRealtime() - soughtAt > SEEK_SETTLE_MS
+        if (ranDry) Log.d(TAG, "Better stream for ${item.mediaId} stopped to buffer at ${at}ms")
+        val tooOften = ranDry && shortStalls.add(item.mediaId)
         stallJob = scope.launch {
-            delay(STALL_FALLBACK_MS)
+            if (!tooOften) delay(STALL_FALLBACK_MS)
             if (player.playbackState != Player.STATE_BUFFERING || !player.playWhenReady) return@launch
             if (player.currentMediaItem?.localConfiguration?.uri != uri || kotlin.math.abs(player.currentPosition - at) > 1_000) return@launch
-            Log.w(TAG, "Better stream for ${item.mediaId} stalled for ${STALL_FALLBACK_MS}ms at ${at}ms; back to the one before it")
+            Log.w(TAG, "Better stream for ${item.mediaId} ${if (tooOften) "kept stopping" else "stalled for ${STALL_FALLBACK_MS}ms"} at ${at}ms; back to the one before it")
             StreamResolver.dropUpgrade(item.mediaId)
             val stalled = selectedUri(uri)
             externalStreamKeyOf(stalled)?.let { ExternalStreams.failed(item.mediaId, it) }
@@ -4722,7 +4737,7 @@ class PlaybackService : MediaLibraryService() {
             player.seekTo(index, at)
             player.prepare()
             PlaybackRequests.report("The better stream kept stopping, so this song went back to the one before it")
-            noteStall(item.mediaId)
+            noteStall(item.mediaId, tooOften)
             if (item.mediaId != tooSlowFor) upgradeAgainSoon(item.mediaId)
         }
     }
@@ -5191,6 +5206,10 @@ class PlaybackService : MediaLibraryService() {
         const val STALL_MIN_POSITION_MS = 3_000L
         /** Stalls of its better streams after which a song stays on the regular one. */
         const val STALLS_HOLD = 2
+        /** Short stops of its better stream after which a song goes back to the regular one. */
+        const val SHORT_STALLS_HOLD = 3
+        /** Buffering this soon after a seek is the seek's own. */
+        const val SEEK_SETTLE_MS = 2_000L
         /** Stuck buffering this long mid-song, a music video's picture steps down a rung. */
         const val VIDEO_STALL_MS = 6_000L
         /** How many times one song's picture may step down after stalls. */
