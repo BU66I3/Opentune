@@ -4676,7 +4676,12 @@ class PlaybackService : MediaLibraryService() {
             }
 
             override fun onCapabilitiesChanged(network: android.net.Network, networkCapabilities: android.net.NetworkCapabilities) {
-                scope.launch(Dispatchers.Main) { updatePreload() }
+                scope.launch(Dispatchers.Main) {
+                    updatePreload()
+                    // Whether there's a connection is remembered for two seconds (see AppSettings.isOnline).
+                    delay(2_100)
+                    car.networkChanged()
+                }
             }
         }
         if (runCatching { manager.registerDefaultNetworkCallback(callback) }.isSuccess) networkCallback = callback

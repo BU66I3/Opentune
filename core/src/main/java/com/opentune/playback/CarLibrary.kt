@@ -86,7 +86,8 @@ class CarLibrary(
     private val episodes = ConcurrentHashMap<String, com.opentune.data.podcasts.PodcastEpisode>()
 
     internal var hideExplicit: () -> Boolean = { ContentFilter.hideExplicit }
-    private fun filtered(rows: List<Song>) = ContentFilter.songs(rows, hideExplicit())
+    /** AI Shield isn't for the listener's own songs and downloads, here as on the phone; what's fetched has been through it. */
+    private fun filtered(rows: List<Song>) = rows.filterNot { hideExplicit() && it.isExplicit == true }
     private val fallbackPages = ConcurrentHashMap.newKeySet<String>()
 
     internal var online: () -> Boolean = AppSettings::isOnline
@@ -122,7 +123,8 @@ class CarLibrary(
             fresh()?.let { return it }
             if (!hasLocal && cached.isEmpty()) return refresh(false)
             if (background == null && !hasLocal) return loadOr(cached) { refresh(true) }
-            if (!mutex.isLocked) background?.launch(Dispatchers.IO) {
+            // One already loading is waited for, then its rows are taken: it may not tell this page itself.
+            background?.launch(Dispatchers.IO) {
                 val refreshed = loadOr(cached) { refresh(true) }
                 if (refreshed != cached) withContext(Dispatchers.Main) {
                     onRowsChanged(parent, refreshed.size)
@@ -146,6 +148,8 @@ class CarLibrary(
     private suspend fun loadEpisodes() = podcasts.latest(latestEpisodes.previous())
     private val suggestions = BrowseCache(PODCASTS) { podcasts.toTry() }
     private val refreshPlaylists = Mutex()
+    /** Whose playlists were last asked for, and when: a page telling the car to load it again mustn't ask again. */
+    @Volatile private var playlistsAsked: Pair<String, Long>? = null
     private val collectionPages = ConcurrentHashMap<String, BrowseCache<Song>>()
     private val showPages = ConcurrentHashMap<String, BrowseCache<PodcastEpisode>>()
     private val artistPages = ConcurrentHashMap<String, BrowseCache<com.opentune.data.model.ArtistPage>>()
@@ -230,7 +234,11 @@ class CarLibrary(
             }
             parentId == ROOT -> rootTabs(limit)
             parentId == DIRECTORY -> destinations()
-            parentId == BROWSE -> browseItems()
+            parentId == BROWSE -> {
+                // It has nothing to list without a connection, and fails.
+                if (!online()) shownOffline += BROWSE
+                browseItems()
+            }
             parentId == RELEASES || parentId.startsWith(MOOD) -> {
                 val rows = browseRows(parentId)
                 if (rows.size <= MAX_SONGS) rows else rows.chunked(MAX_SONGS).mapIndexed { index, chunk ->
@@ -293,8 +301,18 @@ class CarLibrary(
             parentId.startsWith(SERVER_PLAYLIST) -> songs(parentId, Subsonic.playlist(parentId.removePrefix(SERVER_PLAYLIST)).second)
             else -> emptyList()
         }
+        if (parentId in WITH_CONNECTION && !online()) shownOffline += parentId
         grantArtwork(items, browser)
         return items
+    }
+
+    /** Pages cut down to what plays without a connection, to be shown whole once there is one. */
+    private val shownOffline = ConcurrentHashMap.newKeySet<String>()
+
+    /** The network changed: the pages listed without one are told to load again. */
+    fun networkChanged() {
+        if (shownOffline.isEmpty() || !online()) return
+        shownOffline.toList().forEach { if (shownOffline.remove(it)) onRowsChanged(it, Int.MAX_VALUE) }
     }
 
     suspend fun search(query: String, browser: MediaSession.ControllerInfo): List<MediaItem> {
@@ -438,7 +456,8 @@ class CarLibrary(
         val useLocal = download || !online()
         val items = songs.mapIndexedNotNull { index, song ->
             if (hideExplicit() && song.isExplicit == true) return@mapIndexedNotNull null
-            val file = if (useLocal) Downloads.fileFor(song.videoId) else null
+            // A book is one recording: a chapter on the phone plays from there, whichever others stream.
+            val file = if (useLocal || Audiobooks.isChapter(song.videoId)) Downloads.fileFor(song.videoId) else null
             if (download && file == null) return@mapIndexedNotNull null
             val item = song.toMediaItem().buildUpon().apply {
                 file?.let { setUri(Uri.fromFile(it)) }
@@ -464,16 +483,11 @@ class CarLibrary(
             val next = Audiobooks.nextChapter(initial)
             if (next != null) localIds.indexOf(next).takeIf { it >= 0 } else initial.resumeIndex(localIds)
         } else initial.resumeIndex(localIds)
-        if (localIndex != null) {
+        if (localIndex != null && (!online() || localIds.containsAll(Audiobooks.savedOrder(bookId).ifEmpty { listOf("") }))) {
             return queue(local, localIndex, initial.positionFor(local[localIndex].videoId) ?: 0L,
                 explicit = true, download = true)
         }
-        val stored = Audiobooks.savedOrder(bookId)
-        val previous = collectionPages[BOOK_PAGE + Uri.encode(bookId)]?.previous().orEmpty()
-        val chapters = if (initial.chapterEnded && initial.chapterId in stored) {
-            val byId = (previous + local).associateBy { it.videoId }
-            stored.map { byId[it] ?: bookSong(initial).copy(videoId = it) }
-        } else loadOr(emptyList()) { bookChapters(bookId, Audiobooks.nextChapter(initial) ?: initial.chapterId) }
+        val chapters = wholeBook(bookId)
         // Re-read after the network request. The listener may have moved to a new chapter.
         val saved = Audiobooks.progress.value[bookId] ?: return null
         if (saved.finished && chapters.isNotEmpty()) return queue(chapters, 0, 0L, explicit = true)
@@ -608,7 +622,10 @@ class CarLibrary(
         !(hideExplicit() && item.explicit) && (item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true))
 
     private fun savedMixes() =
-        DailyMixes.latest + MixSnapshots.mixes(MixSnapshots.GENRES).value +
+        DailyMixes.latest.ifEmpty {
+            // The car can start the player without the phone's Home, which makes them.
+            DailyMixes.build(History.records.value, hidden = LibraryStore.hidden.value).also(DailyMixes::publish)
+        } + MixSnapshots.mixes(MixSnapshots.GENRES).value +
             MixSnapshots.mixes(MixSnapshots.DISCOVER).value
 
     private fun mixes(): List<DailyMixes.Mix> {
@@ -799,8 +816,10 @@ class CarLibrary(
             val owner = LibraryCache.owner()
             val hasLocal = isNotEmpty() || cached.isNotEmpty() || savedLists(BrowseType.PLAYLIST).isNotEmpty()
             val account = if (background != null && hasLocal) {
-                if (!refreshPlaylists.isLocked) background.launch(Dispatchers.IO) {
+                val asked = playlistsAsked?.takeIf { it.first == owner && elapsedMs() - it.second < BROWSE_FRESH_MS }
+                if (asked == null && !refreshPlaylists.isLocked) background.launch(Dispatchers.IO) {
                     refreshPlaylists.withLock {
+                        playlistsAsked = owner to elapsedMs()
                         val fresh = accountPlaylists(cached, online()) { MusicRepository.libraryPlaylists() }
                         if (owner == LibraryCache.owner() && fresh != cached && LibraryCache.playlists.value != cached) {
                             withContext(Dispatchers.Main) { onRowsChanged(PLAYLISTS, fresh.size) }
@@ -835,7 +854,7 @@ class CarLibrary(
     private suspend fun collectionItems(parent: String, requestedId: String? = null): List<MediaItem> {
         val id = parent.removePrefix(COLLECTION)
         val cached = withContext(Dispatchers.IO) { LibraryCache.inspect(id) }
-        val allowed = filtered(cached?.songs.orEmpty())
+        val allowed = ContentFilter.songs(cached?.songs.orEmpty(), hideExplicit())
         val playableRows = allowed.filter { playable(it.videoId) }
         val local = playableRows.ifEmpty { downloadedSongs(DownloadedLists.get(id)) }
         val complete = playableRows.isNotEmpty() && playableRows.size == allowed.size &&
@@ -846,11 +865,12 @@ class CarLibrary(
         return songs(parent, tracks)
     }
 
-    internal fun downloadedItems(): List<MediaItem> = listOf(
+    internal fun downloadedItems(): List<MediaItem> = listOfNotNull(
         category(DOWNLOAD_PLAYLISTS, "Playlists", CarIcons.QueueMusic),
         category(DOWNLOAD_ALBUMS, "Albums", CarIcons.Album),
         category(DOWNLOAD_ARTISTS, "Artists", CarIcons.Person),
         category(DOWNLOAD_PODCASTS, "Podcasts", CarIcons.Podcasts),
+        category(DOWNLOAD_BOOKS, "Books", CarIcons.MenuBook).takeIf { downloadedFiles().any { Audiobooks.isChapter(it.videoId) } },
     )
 
     private fun category(id: String, title: String, icon: Int): MediaItem =
@@ -1015,18 +1035,40 @@ class CarLibrary(
         return chapterRows(parent, pageRows(list, page ?: 0))
     }
 
+    /**
+     * Every chapter of [id], to queue: only some of them may be on the phone, and playing those alone
+     * skipped the rest. When the book can't be read, its known order stands in, then what's here.
+     */
+    private suspend fun wholeBook(id: String): List<Song> {
+        val local = downloadedChapters(id)
+        if (!online()) return local
+        val order = Audiobooks.savedOrder(id)
+        val byId = local.associateBy { it.videoId }
+        if (order.isNotEmpty() && order.all { it in byId }) return order.map(byId::getValue)
+        // The tap waits this long at most, also behind a load already under way.
+        val page = kotlinx.coroutines.withTimeoutOrNull(BOOK_TIMEOUT_MS) { loadOr(emptyList()) { bookPage(id, hasLocal = false) } }
+        if (!page.isNullOrEmpty()) return page
+        val book = Audiobooks.progress.value[id]?.let(::bookSong) ?: local.firstOrNull() ?: return local
+        return order.mapIndexed { i, chapter -> byId[chapter] ?: book.copy(videoId = chapter, title = "Chapter ${i + 1}") }.ifEmpty { local }
+    }
+
     private suspend fun bookChapters(id: String, requestedId: String?): List<Song> {
         val local = downloadedChapters(id).ifEmpty {
             listOfNotNull(Audiobooks.progress.value[id]?.let(::bookSong)?.takeIf { playable(it.videoId) })
         }
-        val parent = BOOK_PAGE + Uri.encode(id)
-        return pageRows(parent, collectionPages, canList(local, requestedId) { it.videoId }) {
+        if (requestedId != null && online()) {
+            listOf(wholeBook(id), local).firstOrNull { all -> all.any { it.videoId == requestedId } }?.let { return it }
+        }
+        return bookPage(id, canList(local, requestedId) { it.videoId }).ifEmpty { local }
+    }
+
+    private suspend fun bookPage(id: String, hasLocal: Boolean): List<Song> =
+        pageRows(BOOK_PAGE + Uri.encode(id), collectionPages, hasLocal) {
             val fallback = it || Audiobooks.savedOrder(id).isNotEmpty() || Audiobooks.progress.value.containsKey(id)
             val page = loadBook(id, if (fallback) BOOK_TIMEOUT_MS else 0L)
             if (Audiobooks.savedOrder(id).isEmpty()) Audiobooks.rememberChapters(id, page.chapters)
             page.chapters.map { it.toSong(page.book) }
-        }.ifEmpty { local }
-    }
+        }
 
     private fun chapterRows(parent: String, rows: List<Song>): List<MediaItem> = rows.map {
         song(parent, it, type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = CarIcons.MenuBook) {
@@ -1295,6 +1337,8 @@ class CarLibrary(
     companion object {
         private const val TAG = "CarLibrary"
         const val ROOT = "root"
+        /** The pages that show less without a connection. */
+        private val WITH_CONNECTION get() = setOf(HOME, BROWSE, LIBRARY, PLAYLISTS)
         private const val DIRECTORY = "browse" // The original one-tab directory ID.
         internal const val BROWSE = "discover"
         private const val BROWSE_PAGE = "browse-page:"

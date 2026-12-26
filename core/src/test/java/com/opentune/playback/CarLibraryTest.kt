@@ -33,6 +33,7 @@ import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -1040,7 +1041,8 @@ class CarLibraryTest {
     fun continueAfterChapterEndUsesNextDownloadedFileWithoutNetwork() = runBlocking {
         val ids = listOf("book:timer/1.mp3", "book:timer/2.mp3")
         Audiobooks.init(context)
-        Audiobooks.save(ids.first(), 60_000L, "Timer", "Reader", reachedEnd = true, queueChapters = ids)
+        Audiobooks.rememberChapters("timer", ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, id, 60_000L) })
+        Audiobooks.save(ids.first(), 60_000L, "Timer", "Reader", reachedEnd = true)
         val saved = Audiobooks.progress.value.getValue("timer")
         assertEquals(1, saved.resumeIndex(ids))
         withDownloadedFiles(ids) {
@@ -1180,8 +1182,55 @@ class CarLibraryTest {
         val files = listOf("book:fromFiles/10.mp3", "book:fromFiles/2.mp3")
         withDownloadedFiles(files) {
             Audiobooks.save(files.first(), 40_000, "Book", "Author", reachedEnd = true)
-            assertTrue(Audiobooks.progress.value.getValue("fromFiles").finished)
+            // What was kept of a book doesn't say where it ends, queued together or not.
+            assertFalse(Audiobooks.progress.value.getValue("fromFiles").finished)
+            Audiobooks.save(files.last(), 40_000, "Book", "Author", reachedEnd = true, queueChapters = files.reversed())
+            assertFalse(Audiobooks.progress.value.getValue("fromFiles").finished)
         }
+    }
+
+    @Test
+    fun aPartlyDownloadedBookPlaysItsOtherChaptersToo() = runBlocking {
+        Audiobooks.init(context)
+        val ids = (1..4).map { "book:partly/$it.mp3" }
+        val tile = MediaItem.Builder().setMediaId("book-continue|${ids[1]}").build()
+        Audiobooks.save(ids[1], 45_000L, "Book", "Reader")
+        withDownloadedFiles(listOf(ids[0], ids[1], ids[3])) {
+            car.loadBook = { _, _ -> Audiobooks.BookPage(Audiobooks.Book("partly", "Book", "Reader"), null, null,
+                ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, "Part ${i + 1}", 60_000L) }) }
+            val row = MediaItem.Builder().setMediaId("${CarLibrary.BOOK_PAGE}partly|${ids[1]}").build()
+            for (tapped in listOf(tile, row)) {
+                val queue = car.resolve(listOf(tapped), 0, 0L)
+                assertEquals(ids, queue.mediaItems.map { it.mediaId })
+                assertEquals(1, queue.startIndex)
+                assertEquals("file", queue.mediaItems[1].localConfiguration?.uri?.scheme)
+            }
+            // The book can't be read, but its order is known: each chapter keeps a name of its own.
+            Audiobooks.rememberChapters("partly", ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, "Part ${i + 1}", 60_000L) })
+            val cold = CarLibrary(context).apply { online = { true }; loadBook = { _, _ -> throw IOException("Timeout") } }
+            val queue = cold.resolve(listOf(tile), 0, 0L)
+            assertEquals(ids, queue.mediaItems.map { it.mediaId })
+            assertEquals("Chapter 3", queue.mediaItems[2].mediaMetadata.title)
+            // Without a connection only what's here can play.
+            cold.online = { false }
+            assertEquals(listOf(ids[0], ids[1], ids[3]), cold.resolve(listOf(tile), 0, 0L).mediaItems.map { it.mediaId })
+        }
+    }
+
+    @Test
+    fun pagesShownOfflineLoadAgainOnceConnected() = runBlocking {
+        val told = mutableListOf<String>()
+        val library = CarLibrary(context, onRowsChanged = { parent, _ -> told += parent })
+        library.online = { false }
+        library.children(CarLibrary.LIBRARY, null)
+        runCatching { library.children(CarLibrary.BROWSE, null) }
+        library.networkChanged()
+        assertEquals(emptyList<String>(), told)
+        library.online = { true }
+        library.networkChanged()
+        assertEquals(setOf(CarLibrary.LIBRARY, CarLibrary.BROWSE), told.toSet())
+        library.networkChanged()
+        assertEquals(2, told.size)
     }
 
     @Test

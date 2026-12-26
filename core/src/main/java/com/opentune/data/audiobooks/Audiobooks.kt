@@ -184,9 +184,9 @@ object Audiobooks {
             it.state == com.opentune.data.download.DownloadState.DONE && isChapter(it.song.videoId) &&
                 bookOf(it.song.videoId) == book
         }.map { it.song.videoId }
-        // A single queued chapter can be a standalone selection from a longer book.
-        if (chapters.size > 1 && current in chapters) return chapters.last()
-        return orderChapters(book, downloaded).lastOrNull()?.takeIf { current in downloaded }
+        // A single queued chapter can be a standalone selection from a longer book, and a queue of
+        // downloads only the part of it that was kept: neither says where the book ends.
+        return chapters.lastOrNull()?.takeIf { chapters.size > 1 && current in chapters && !downloaded.containsAll(chapters) }
     }
 
     /** Where to pick [chapterId] up, when it's the chapter its book was left in. */
