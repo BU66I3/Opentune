@@ -44,7 +44,6 @@ import com.opentune.data.releases.NewReleases
 import com.opentune.data.settings.AppSettings
 import com.opentune.data.subsonic.Subsonic
 import com.opentune.i18n.Tr
-import com.opentune.ui.theme.AppIcons
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -63,7 +62,7 @@ import kotlinx.coroutines.withContext
  *  - Library: downloads, liked music, saved collections, podcasts, books and the music server;
  *  - search, typed or spoken.
  *
- * Each tab carries its own icon from the app's icon system (AppIcons).
+ * Each tab carries its own icon from [CarIcons].
  *
  * Albums, playlists and artists open as their own pages. A song carries the
  * list it was shown in (`<parent>|<videoId>`), so tapping it queues that list
@@ -192,17 +191,17 @@ class CarLibrary(
 
     /** With one tab, show a directory so even offline browsers can reach every destination. */
     internal fun rootTabs(limit: Int): List<MediaItem> = when (limit) {
-        1 -> listOf(tab(DIRECTORY, "Browse", AppIcons.LibraryMusic, grid = true))
+        1 -> listOf(tab(DIRECTORY, "Browse", CarIcons.LibraryMusic, grid = true))
         2 -> destinations().filter { it.mediaId == HOME || it.mediaId == LIBRARY }
         3 -> destinations().filterNot { it.mediaId == BROWSE }
         else -> destinations()
     }
 
     private fun destinations() = listOf(
-        tab(HOME, "Home", AppIcons.Home, grid = true),
-        tab(RECENT, "Recents", AppIcons.History, grid = false),
-        tab(BROWSE, "Browse", AppIcons.Explore, grid = true),
-        tab(LIBRARY, "Library", AppIcons.LibraryMusic, grid = true),
+        tab(HOME, "Home", CarIcons.Home, grid = true),
+        tab(RECENT, "Recents", CarIcons.History, grid = false),
+        tab(BROWSE, "Browse", CarIcons.Explore, grid = true),
+        tab(LIBRARY, "Library", CarIcons.LibraryMusic, grid = true),
     )
 
     fun root(): MediaItem = folder(ROOT, "NepTune", browsableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
@@ -237,7 +236,7 @@ class CarLibrary(
                 if (rows.size <= MAX_SONGS) rows else rows.chunked(MAX_SONGS).mapIndexed { index, chunk ->
                     val first = index * MAX_SONGS + 1
                     folder(BROWSE_PAGE + Uri.encode(parentId) + ":" + index,
-                        Tr.f("Items {0}–{1}", first, first + chunk.lastIndex), fallbackIcon = AppIcons.Explore)
+                        Tr.f("Items {0}–{1}", first, first + chunk.lastIndex), fallbackIcon = CarIcons.Explore)
                 }
             }
             parentId == MOODS -> moods.rows(false).flatMap { section ->
@@ -245,7 +244,7 @@ class CarLibrary(
                     val key = MOOD + Uri.encode(mood.browseId) + ":" + Uri.encode(mood.params.orEmpty())
                     if (!online() && !hasMoodContent(key)) return@mapNotNull null
                     folder(key,
-                        mood.title, artwork = mood.thumbnailUrl, group = section.title, fallbackIcon = AppIcons.Explore)
+                        mood.title, artwork = mood.thumbnailUrl, group = section.title, fallbackIcon = CarIcons.Explore)
                 }
             }
             parentId.startsWith(MIX) -> {
@@ -257,8 +256,8 @@ class CarLibrary(
             isDownloadNode(parentId) -> downloadRows(parentId)
             parentId == DOWNLOAD_PLAYLISTS -> downloadedLists(BrowseType.PLAYLIST)
             parentId == DOWNLOAD_ALBUMS -> downloadedAlbums()
-            parentId == DOWNLOAD_ARTISTS -> downloadGroups(downloadedFiles().filter(::isMusic), DOWNLOAD_ARTIST, AppIcons.Person, Song::artist)
-            parentId == DOWNLOAD_PODCASTS -> downloadGroups(downloadedFiles().filter(::isPodcast), DOWNLOAD_SHOW, AppIcons.Podcasts, ::showName, ::showKey)
+            parentId == DOWNLOAD_ARTISTS -> downloadGroups(downloadedFiles().filter(::isMusic), DOWNLOAD_ARTIST, CarIcons.Person, Song::artist)
+            parentId == DOWNLOAD_PODCASTS -> downloadGroups(downloadedFiles().filter(::isPodcast), DOWNLOAD_SHOW, CarIcons.Podcasts, ::showName, ::showKey)
             parentId == DOWNLOAD_BOOKS -> downloadedBooks()
             parentId == PODCASTS -> podcastItems()
             parentId == BOOKS -> books()
@@ -652,7 +651,7 @@ class CarLibrary(
             savedMixes.take(PER_SHELF).forEach { mix ->
                 add(folder(MIX + Uri.encode(mix.id), mix.title, mix.subtitle, mix.covers.firstOrNull(),
                     MediaMetadata.MEDIA_TYPE_PLAYLIST, group = "Your mixes", artworkId = downloadCover(mix.songs),
-                    fallbackIcon = AppIcons.QueueMusic))
+                    fallbackIcon = CarIcons.QueueMusic))
             }
             addAll(shelfRows("home", shelves.filterNot { it == personal }))
         }
@@ -717,14 +716,14 @@ class CarLibrary(
                 val episode = play.episode
                 val id = episode.showBrowseId
                 val row = if (id != null) folder(PODCAST_SHOW + id, episode.showTitle,
-                    artwork = episode.thumbnailUrl, type = MediaMetadata.MEDIA_TYPE_PODCAST, fallbackIcon = AppIcons.Podcasts)
+                    artwork = episode.thumbnailUrl, type = MediaMetadata.MEDIA_TYPE_PODCAST, fallbackIcon = CarIcons.Podcasts)
                 else episodes(PODCAST_CONTINUE, listOf(episode), null, rememberList = false).single()
                 rows += play.updatedAt to row
             }
         Audiobooks.inProgress().filter { playable(Audiobooks.nextChapter(it) ?: it.chapterId) }.forEach { book ->
             rows += book.updatedAt to folder(BOOK_PAGE + Uri.encode(book.bookId), book.title, book.author,
                 Audiobooks.Book(book.bookId, book.title, book.author).coverUrl,
-                type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, fallbackIcon = AppIcons.MenuBook)
+                type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, fallbackIcon = CarIcons.MenuBook)
         }
         return rows.sortedByDescending { it.first }.map { it.second }.distinctBy { it.mediaId }.take(MAX_SONGS)
     }
@@ -733,11 +732,11 @@ class CarLibrary(
         moodPages[key]?.previous().orEmpty().any { shelf -> shelf.items.any(::availableItem) }
 
     private suspend fun browseItems(): List<MediaItem> = buildList {
-        if (online() || releases.rows(true).any { shelf -> shelf.items.any(::availableItem) }) add(category(RELEASES, "New releases", AppIcons.NewReleases))
-        if (online() || latestEpisodes.rows(true).any { playable(it.videoId) }) add(category(PODCAST_NEW, NEW_TITLE, AppIcons.Podcasts))
-        if (online() || moodPages.keys.any(::hasMoodContent)) add(category(MOODS, "Moods & genres", AppIcons.Explore))
+        if (online() || releases.rows(true).any { shelf -> shelf.items.any(::availableItem) }) add(category(RELEASES, "New releases", CarIcons.NewReleases))
+        if (online() || latestEpisodes.rows(true).any { playable(it.videoId) }) add(category(PODCAST_NEW, NEW_TITLE, CarIcons.Podcasts))
+        if (online() || moodPages.keys.any(::hasMoodContent)) add(category(MOODS, "Moods & genres", CarIcons.Explore))
         if (online() || radioStations().isNotEmpty() || stations.rows(true).isNotEmpty()) {
-            add(category(RADIO, "Radio stations", AppIcons.Radio))
+            add(category(RADIO, "Radio stations", CarIcons.Radio))
         }
         if (isEmpty()) throw java.io.IOException("Browse unavailable offline")
     }
@@ -746,7 +745,7 @@ class CarLibrary(
         loadSavedQueue()?.let { saved ->
             val ref = resumeIndex(saved)?.let(saved.songs::get)
             if (ref != null && filtered(listOf(ref.toSong())).isNotEmpty() && playable(ref.videoId)) {
-                val item = song("home-resume", ref.toSong(), fallbackIcon = AppIcons.PlayArrow)
+                val item = song("home-resume", ref.toSong(), fallbackIcon = CarIcons.PlayArrow)
                 add(item.buildUpon().setMediaId(RESUME_QUEUE).setMediaMetadata(item.mediaMetadata.buildUpon()
                     .setTitle(com.opentune.i18n.Tr.t("Resume playback"))
                     .setSubtitle(ref.title)
@@ -761,34 +760,34 @@ class CarLibrary(
     }
 
     internal fun libraryItems(limit: Int = 0): List<MediaItem> = buildList {
-        if (limit == 2) add(category(RECENT, "Recents", AppIcons.History))
-        if (limit == 2 || limit == 3) add(category(BROWSE, "Browse", AppIcons.Explore))
-        add(category(DOWNLOADS, "Downloaded", AppIcons.DownloadDone))
+        if (limit == 2) add(category(RECENT, "Recents", CarIcons.History))
+        if (limit == 2 || limit == 3) add(category(BROWSE, "Browse", CarIcons.Explore))
+        add(category(DOWNLOADS, "Downloaded", CarIcons.DownloadDone))
         if (!online()) {
-            if (LibraryStore.liked.value.any { !hiddenRef(it) && playable(it.videoId) }) add(category(LIKED, "Liked songs", AppIcons.Favorite))
+            if (LibraryStore.liked.value.any { !hiddenRef(it) && playable(it.videoId) }) add(category(LIKED, "Liked songs", CarIcons.Favorite))
             val files = downloadedFiles()
             if (files.any(::isMusic) || LibraryStore.playlists.value.any { list -> list.songs.any { playable(it.videoId) } }) {
-                add(category(PLAYLISTS, "Playlists", AppIcons.QueueMusic))
+                add(category(PLAYLISTS, "Playlists", CarIcons.QueueMusic))
             }
             if (files.any { isMusic(it) && !it.albumName.isNullOrBlank() } || downloadedLists(BrowseType.ALBUM).isNotEmpty()) {
-                add(category(DOWNLOAD_ALBUMS, "Albums", AppIcons.Album))
+                add(category(DOWNLOAD_ALBUMS, "Albums", CarIcons.Album))
             }
-            if (files.any(::isMusic)) add(category(DOWNLOAD_ARTISTS, "Artists", AppIcons.Person))
-            if (files.any(::isPodcast)) add(category(DOWNLOAD_PODCASTS, "Podcasts", AppIcons.Podcasts))
-            if (files.any { Audiobooks.isChapter(it.videoId) }) add(category(DOWNLOAD_BOOKS, "Books", AppIcons.MenuBook))
+            if (files.any(::isMusic)) add(category(DOWNLOAD_ARTISTS, "Artists", CarIcons.Person))
+            if (files.any(::isPodcast)) add(category(DOWNLOAD_PODCASTS, "Podcasts", CarIcons.Podcasts))
+            if (files.any { Audiobooks.isChapter(it.videoId) }) add(category(DOWNLOAD_BOOKS, "Books", CarIcons.MenuBook))
             return@buildList
         }
-        add(category(LIKED, "Liked songs", AppIcons.Favorite))
-        add(category(PLAYLISTS, "Playlists", AppIcons.QueueMusic))
-        add(category(ALBUMS, "Albums", AppIcons.Album))
-        add(category(ARTISTS, "Artists", AppIcons.Person))
-        add(category(PODCASTS, "Podcasts", AppIcons.Podcasts))
-        add(category(BOOKS, "Books", AppIcons.MenuBook))
-        if (Subsonic.server.value != null) add(folder(SERVER, "Your music server", fallbackIcon = AppIcons.Storage))
+        add(category(LIKED, "Liked songs", CarIcons.Favorite))
+        add(category(PLAYLISTS, "Playlists", CarIcons.QueueMusic))
+        add(category(ALBUMS, "Albums", CarIcons.Album))
+        add(category(ARTISTS, "Artists", CarIcons.Person))
+        add(category(PODCASTS, "Podcasts", CarIcons.Podcasts))
+        add(category(BOOKS, "Books", CarIcons.MenuBook))
+        if (Subsonic.server.value != null) add(folder(SERVER, "Your music server", fallbackIcon = CarIcons.Storage))
     }
 
     private suspend fun playlists(): List<MediaItem> = buildList {
-        val icon = AppIcons.QueueMusic
+        val icon = CarIcons.QueueMusic
         if (!online()) addAll(downloadedLists(BrowseType.PLAYLIST))
         val local = LibraryStore.playlists.value
         local.filter { online() || it.songs.any { ref -> !hiddenRef(ref) && playable(ref.videoId) } }.forEach { playlist ->
@@ -826,11 +825,11 @@ class CarLibrary(
     private fun savedLists(type: BrowseType): List<MediaItem> =
         LibraryStore.savedLists.value.filter { MusicRepository.typeOf(it.browseId) == type }.map {
             browseFolder(it.browseId, it.title, it.subtitle, it.thumbnailUrl, null,
-                fallbackIcon = if (type == BrowseType.ALBUM) AppIcons.Album else AppIcons.QueueMusic)
+                fallbackIcon = if (type == BrowseType.ALBUM) CarIcons.Album else CarIcons.QueueMusic)
         }
 
     private fun followedArtists(): List<MediaItem> = NewReleases.followed.value.map {
-        browseFolder(it.browseId, it.name, "", it.thumbnailUrl, null, fallbackIcon = AppIcons.Person)
+        browseFolder(it.browseId, it.name, "", it.thumbnailUrl, null, fallbackIcon = CarIcons.Person)
     }
 
     private suspend fun collectionItems(parent: String, requestedId: String? = null): List<MediaItem> {
@@ -848,10 +847,10 @@ class CarLibrary(
     }
 
     internal fun downloadedItems(): List<MediaItem> = listOf(
-        category(DOWNLOAD_PLAYLISTS, "Playlists", AppIcons.QueueMusic),
-        category(DOWNLOAD_ALBUMS, "Albums", AppIcons.Album),
-        category(DOWNLOAD_ARTISTS, "Artists", AppIcons.Person),
-        category(DOWNLOAD_PODCASTS, "Podcasts", AppIcons.Podcasts),
+        category(DOWNLOAD_PLAYLISTS, "Playlists", CarIcons.QueueMusic),
+        category(DOWNLOAD_ALBUMS, "Albums", CarIcons.Album),
+        category(DOWNLOAD_ARTISTS, "Artists", CarIcons.Person),
+        category(DOWNLOAD_PODCASTS, "Podcasts", CarIcons.Podcasts),
     )
 
     private fun category(id: String, title: String, icon: Int): MediaItem =
@@ -868,7 +867,7 @@ class CarLibrary(
         if (type == BrowseType.PLAYLIST) {
             val music = downloadedFiles().filter(::isMusic)
             add(folder(DOWNLOAD_TRACKS, "All downloaded songs", type = MediaMetadata.MEDIA_TYPE_PLAYLIST,
-                artworkId = downloadCover(music), fallbackIcon = AppIcons.Download))
+                artworkId = downloadCover(music), fallbackIcon = CarIcons.Download))
         }
         DownloadedLists.lists.value.forEach { list ->
             val album = MusicRepository.typeOf(list.id) == BrowseType.ALBUM
@@ -879,7 +878,7 @@ class CarLibrary(
                 artwork = if (online()) list.thumbnailUrl else null,
                 artworkId = downloadCover(tracks),
                 type = if (album) MediaMetadata.MEDIA_TYPE_ALBUM else MediaMetadata.MEDIA_TYPE_PLAYLIST,
-                fallbackIcon = if (album) AppIcons.Album else AppIcons.QueueMusic))
+                fallbackIcon = if (album) CarIcons.Album else CarIcons.QueueMusic))
         }
     }
 
@@ -894,7 +893,7 @@ class CarLibrary(
         return lists + independentlyDownloaded.groupBy(::albumKey).map { (key, songs) ->
             val first = songs.first()
             folder(DOWNLOAD_ALBUM + Uri.encode(key), first.albumName.orEmpty(), first.artist,
-                artworkId = downloadCover(songs), type = MediaMetadata.MEDIA_TYPE_ALBUM, fallbackIcon = AppIcons.Album)
+                artworkId = downloadCover(songs), type = MediaMetadata.MEDIA_TYPE_ALBUM, fallbackIcon = CarIcons.Album)
         }
     }
 
@@ -938,12 +937,12 @@ class CarLibrary(
             else -> emptyList()
         }
         listed[parent] = list
-        if (page == null && list.size > MAX_SONGS) return pageFolders(DOWNLOAD_PAGE, parent, list, AppIcons.Download)
+        if (page == null && list.size > MAX_SONGS) return pageFolders(DOWNLOAD_PAGE, parent, list, CarIcons.Download)
         val rows = pageRows(list, page ?: 0)
         return when {
             parent.startsWith(DOWNLOAD_SHOW) -> episodes(parent, downloadedEpisodes(rows), null, rememberList = false)
             parent.startsWith(DOWNLOAD_BOOK) -> chapterRows(parent, rows)
-            else -> rows.map { song(parent, it, fallbackIcon = AppIcons.Download) }
+            else -> rows.map { song(parent, it, fallbackIcon = CarIcons.Download) }
         }
     }
 
@@ -977,7 +976,7 @@ class CarLibrary(
         .groupBy { Audiobooks.bookOf(it.videoId) }.map { (id, songs) ->
             val first = songs.first()
             folder(DOWNLOAD_BOOK + Uri.encode(id), first.albumName ?: Audiobooks.progress.value[id]?.title ?: id,
-                first.artist, artworkId = downloadCover(songs), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, fallbackIcon = AppIcons.MenuBook)
+                first.artist, artworkId = downloadCover(songs), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, fallbackIcon = CarIcons.MenuBook)
         }
 
     private fun downloadedChapters(bookId: String): List<Song> {
@@ -999,7 +998,7 @@ class CarLibrary(
         val yourBooks = (started + kept).mapTo(hashSetOf()) { it.id }
         return (if (online()) started + kept + discover else kept).distinctBy { it.id }.take(MAX_SONGS).map { book ->
             folder(BOOK_PAGE + Uri.encode(book.id), book.title, book.author, book.coverUrl,
-                type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, artworkId = downloadCover(local[book.id].orEmpty()), fallbackIcon = AppIcons.MenuBook,
+                type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK, artworkId = downloadCover(local[book.id].orEmpty()), fallbackIcon = CarIcons.MenuBook,
                 group = if (book.id in yourBooks) "Your books" else "Books to try")
         }
     }
@@ -1012,7 +1011,7 @@ class CarLibrary(
     private suspend fun bookItems(parent: String, page: Int? = null, requestedId: String? = null): List<MediaItem> {
         val list = bookChapters(Uri.decode(parent.removePrefix(BOOK_PAGE)), requestedId)
         listed[parent] = list
-        if (page == null && list.size > MAX_SONGS) return pageFolders(BOOK_CHAPTER_PAGE, parent, list, AppIcons.MenuBook)
+        if (page == null && list.size > MAX_SONGS) return pageFolders(BOOK_CHAPTER_PAGE, parent, list, CarIcons.MenuBook)
         return chapterRows(parent, pageRows(list, page ?: 0))
     }
 
@@ -1030,7 +1029,7 @@ class CarLibrary(
     }
 
     private fun chapterRows(parent: String, rows: List<Song>): List<MediaItem> = rows.map {
-        song(parent, it, type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = AppIcons.MenuBook) {
+        song(parent, it, type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = CarIcons.MenuBook) {
             putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
         }
     }
@@ -1039,7 +1038,7 @@ class CarLibrary(
         Song(book.chapterId, book.title, book.author, Audiobooks.Book(book.bookId, book.title, book.author).coverUrl, albumName = book.title)
 
     private fun bookResumeRows(group: String = "Continue books"): List<MediaItem> = Audiobooks.inProgress().filter { it.positionMs > 0 && !it.finished && playable(Audiobooks.nextChapter(it) ?: it.chapterId) }.take(PER_SHELF).map {
-        song(BOOK_CONTINUE, bookSong(it), Tr.t(group), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = AppIcons.MenuBook)
+        song(BOOK_CONTINUE, bookSong(it), Tr.t(group), type = MediaMetadata.MEDIA_TYPE_AUDIO_BOOK_CHAPTER, fallbackIcon = CarIcons.MenuBook)
     }
 
     private suspend fun <T> loadOr(fallback: T, load: suspend () -> T): T =
@@ -1127,7 +1126,7 @@ class CarLibrary(
                 else -> MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_NOT_PLAYED
             }
             song(parent, e.toSong(), group?.let(com.opentune.i18n.Tr::t),
-                type = MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE, fallbackIcon = AppIcons.Podcasts) {
+                type = MediaMetadata.MEDIA_TYPE_PODCAST_EPISODE, fallbackIcon = CarIcons.Podcasts) {
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
                 putInt(MediaConstants.EXTRAS_KEY_COMPLETION_STATUS, status)
                 if (status == MediaConstants.EXTRAS_VALUE_COMPLETION_STATUS_PARTIALLY_PLAYED) {

@@ -74,6 +74,22 @@ class CarLibraryTest {
     }
 
     @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun iconsAreWhite() = runBlocking {
+        val rows = car.children(CarLibrary.ROOT, null) + car.libraryItems()
+        val icons = rows.mapNotNull { it.mediaMetadata.artworkUri }.filter { it.scheme == "android.resource" }.map { it.lastPathSegment!! }.toSet()
+        assertTrue(icons.size > 4)
+        icons.forEach { name ->
+            val icon = context.getDrawable(context.resources.getIdentifier(name, "drawable", context.packageName))!!
+            val bitmap = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
+            icon.setBounds(0, 0, 48, 48)
+            icon.draw(android.graphics.Canvas(bitmap))
+            val solid = (0 until 48 * 48).map { bitmap.getPixel(it % 48, it / 48) }.filter { android.graphics.Color.alpha(it) == 255 }
+            assertTrue(name, solid.isNotEmpty() && solid.all { it == android.graphics.Color.WHITE })
+        }
+    }
+
+    @Test
     fun libraryIsAGridWhoseTilesAllHaveArt() = runBlocking {
         val tab = car.children(CarLibrary.ROOT, null).single { it.mediaId == CarLibrary.LIBRARY }
         assertEquals(
