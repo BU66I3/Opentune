@@ -212,7 +212,7 @@ class ConnectSessionTest {
 
     /** The states [from] sends from now on, as they go out. */
     private fun statesFrom(from: String): MutableList<ConnectMsg.State> {
-        val got = java.util.Collections.synchronizedList(mutableListOf<ConnectMsg.State>())
+        val got = java.util.concurrent.CopyOnWriteArrayList<ConnectMsg.State>()
         val before = hub.rule
         hub.rule = { m -> if (m is ConnectMsg.State && m.from == from) got += m; before(m) }
         return got
@@ -289,8 +289,8 @@ class ConnectSessionTest {
         // A pause is a change: everywhere, as a paused device says nothing after it.
         val paused = hub.routes.size
         onLoop { a.player.playing = false; a.session.localChanged() }
-        eventually("the pause went out") { hub.routes.drop(paused).any { it.first == "a" && (it.second as? ConnectMsg.State)?.playing == false } }
-        val pause = hub.routes.drop(paused).first { it.first == "a" && (it.second as? ConnectMsg.State)?.playing == false }
+        eventually("the pause went out") { hub.routes.toList().drop(paused).any { it.first == "a" && (it.second as? ConnectMsg.State)?.playing == false } }
+        val pause = hub.routes.toList().drop(paused).first { it.first == "a" && (it.second as? ConnectMsg.State)?.playing == false }
         assertTrue("kept, but a change", (pause.second as ConnectMsg.State).kept)
         assertEquals(null, pause.third)
         onLoop { a.player.playing = true; a.session.localChanged() }
@@ -304,7 +304,7 @@ class ConnectSessionTest {
         oldDevice("old")
         eventually("a hears the old device") { a.others() == setOf("b", "old") }
         val before = hub.routes.size
-        eventually("a state to every relay") { hub.routes.drop(before).any { it.first == "a" && it.second is ConnectMsg.State && it.third == null } }
+        eventually("a state to every relay") { hub.routes.toList().drop(before).any { it.first == "a" && it.second is ConnectMsg.State && it.third == null } }
     }
 
     @Test fun aNewInboxIsANewDeviceSoAPausedOneIsHeardAfterARestartWithoutAGoodbye() {
@@ -472,7 +472,7 @@ class ConnectSessionTest {
     }
 
     @Test fun aQueueCutToFitIsNamedAsItWentSoItIsntAskedForAgain() {
-        val slow = fast.copy(queueMs = 60_000)
+        val slow = fast.copy(queueMs = 60_000, goneMs = 60_000)
         val a = Dev("a", "Phone", timings = slow).start()
         val b = Dev("b", "Chrome", timings = slow).start()
         eventually("connected") { a.others() == setOf("b") && b.others() == setOf("a") }
@@ -492,9 +492,9 @@ class ConnectSessionTest {
         onLoop { a.player.track = track('x'); a.player.queue = long; a.player.playing = true; a.session.localChanged() }
         eventually("b has the queue, cut") { (b.view.value.controlling?.state?.queue?.size ?: 0) in 1 until long.size }
         eventually("several periodic states without the queue") {
-            hub.routes.drop(before).count { it.first == "a" && (it.second as? ConnectMsg.State)?.kept == true } >= 5
+            hub.routes.toList().drop(before).count { it.first == "a" && (it.second as? ConnectMsg.State)?.kept == true } >= 5
         }
-        val later = hub.routes.drop(before)
+        val later = hub.routes.toList().drop(before)
         val states = later.mapNotNull { it.second as? ConnectMsg.State }.filter { it.from == "a" }
         val whole = states.first { !it.kept && it.queue.isNotEmpty() }
         assertTrue("each update names the queue as received", states.filter { it.kept }.all {
