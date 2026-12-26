@@ -1,5 +1,6 @@
 package com.opentune.playback
 
+import androidx.media3.common.Player
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -186,12 +187,42 @@ class UpgradeHandoffTest {
         }
     }
 
-    @Test fun aSongThatKeepsStoppingBrieflyLeavesItsBetterStream() {
-        val stops = ShortStalls(most = 3)
-        assertEquals(listOf(false, false, true), List(3) { stops.add("one") })
-        // Another song starts from nothing.
-        assertFalse(stops.add("two"))
-        stops.add("two"); stops.clear()
-        assertFalse(stops.add("two"))
+    /** The better stream of a song as the player tells of it, on a clock of its own. */
+    private class Playing {
+        var now = 100_000L
+        val stalls = ShortStalls(most = 3, settleMs = 2_000) { now }
+        fun state(state: Int, stream: String? = "flac") = stalls.state(state, playing = true, stream)
+        fun plays(ms: Long = 10_000) { state(Player.STATE_READY); now += ms }
+        /** Runs dry for a second, then plays on. */
+        fun stops(stream: String? = "flac") = state(Player.STATE_BUFFERING, stream).also { now += 1_000; plays() }
+        fun start() = apply { state(Player.STATE_BUFFERING); plays() }
+    }
+
+    @Test fun aStreamThatKeepsRunningDryIsLeftAtItsThirdStop() {
+        val song = Playing().start()
+        assertEquals(listOf(false, false, true), List(3) { song.stops() })
+        // The stream it falls back to starts from nothing, and so does another play.
+        assertFalse(song.stops("saavn"))
+        song.stops("saavn"); song.stalls.clear()
+        assertFalse(song.stops("saavn"))
+        assertFalse(song.stops(null))
+    }
+
+    @Test fun bufferingAfterASeekOrAReconnectIsNotAStop() {
+        val song = Playing().start()
+        repeat(5) {
+            // A seek that takes three seconds to load, and a stop just after it plays on.
+            song.stalls.moved()
+            assertFalse(song.state(Player.STATE_BUFFERING)); song.now += 3_000
+            song.plays(500)
+            assertFalse(song.stops())
+            // Prepared again after an error.
+            song.state(Player.STATE_IDLE)
+            assertFalse(song.state(Player.STATE_BUFFERING)); song.now += 1_000
+            song.plays()
+        }
+        // A seek within what's loaded doesn't hide a real stop later.
+        song.stalls.moved(); song.now += 5_000
+        assertEquals(listOf(false, false, true), List(3) { song.stops() })
     }
 }

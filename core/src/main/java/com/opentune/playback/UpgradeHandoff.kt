@@ -1,5 +1,7 @@
 package com.opentune.playback
 
+import androidx.media3.common.Player
+
 /** A loaded stream may be playable even when a seamless two-player handoff is not. */
 internal enum class UpgradeBridgeResult { COMPLETED, READY_FOR_REPLACEMENT, UNAVAILABLE, ABORTED }
 
@@ -48,19 +50,32 @@ internal suspend fun alignFollower(
     return drift()?.let(::upgradeAlignment) ?: UpgradeAlignment.SEEK
 }
 
-/** Counts how often one song's better stream stopped to buffer for a moment. */
-internal class ShortStalls(private val most: Int) {
-    private var song = ""
+/**
+ * Counts how often a better stream ran dry for a moment while it played, told of each of the player's
+ * states ([state]). Buffering the app or the listener caused doesn't count: a start, a seek ([moved]),
+ * the player prepared again, or a stop within [settleMs] of playing on from one of those.
+ */
+internal class ShortStalls(private val most: Int, private val settleMs: Long, private val clock: () -> Long) {
+    private var stream: String? = null
     private var times = 0
+    private var movedAt = 0L
+    private var last = Player.STATE_IDLE
+    private var dry = false
 
-    /** Counts one more for [mediaId]; true once it has stopped too often to stay on that stream. */
-    fun add(mediaId: String): Boolean {
-        times = if (song == mediaId) times + 1 else 1
-        song = mediaId
+    fun moved() { movedAt = clock() }
+
+    fun clear() { times = 0 }
+
+    /** [stream] is the better stream playing, null for none to count. True once it has run dry too often to stay on. */
+    fun state(now: Int, playing: Boolean, stream: String?): Boolean {
+        if (now == Player.STATE_READY && !dry) moved()
+        dry = now == Player.STATE_BUFFERING && last == Player.STATE_READY && playing && clock() - movedAt > settleMs
+        last = now
+        if (!dry || stream == null) return false
+        times = if (stream == this.stream) times + 1 else 1
+        this.stream = stream
         return times >= most
     }
-
-    fun clear() { song = ""; times = 0 }
 }
 
 internal suspend fun performUpgradeHandoff(

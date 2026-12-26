@@ -935,6 +935,7 @@ class PlaybackService : MediaLibraryService() {
                 val uri = player.currentMediaItem?.localConfiguration?.uri ?: return@collect
                 if (externalStreamKeyOf(selectedUri(uri)) == rendition.key) return@collect
                 upgradeJob?.cancel()
+                shortStalls.clear()
                 swapToUpgrade(player, id, externalStreamUri(id, rendition.key))
             }
         }
@@ -1945,6 +1946,7 @@ class PlaybackService : MediaLibraryService() {
             // A station reached with next or previous is played as much as one tapped;
             // not one only put back in place when the app starts.
             if (mediaSession?.player?.playWhenReady == true) mediaItem?.mediaId?.takeIf(Radio::isRadio)?.let(Radio::station)?.let(Radio::played)
+            shortStalls.clear()
             finishListen()
             startListen(mediaItem?.toSong(), mediaSession?.player?.isPlaying == true, mediaItem?.let(::analysisUri))
             // Only time starts meant to sound now, not a skip made while paused.
@@ -1957,7 +1959,7 @@ class PlaybackService : MediaLibraryService() {
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-            if (reason != Player.DISCONTINUITY_REASON_AUTO_TRANSITION) soughtAt = SystemClock.elapsedRealtime()
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) shortStalls.moved()
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -4688,15 +4690,15 @@ class PlaybackService : MediaLibraryService() {
     private var tooSlowFor: String? = null
 
     /** Stops too short for [STALL_FALLBACK_MS], which cut the song in and out for as long as it played. */
-    private val shortStalls = ShortStalls(SHORT_STALLS_HOLD)
-
-    /** When the place in the song, or the song, was last moved: the player buffers after that by design. */
-    private var soughtAt = 0L
+    private val shortStalls = ShortStalls(SHORT_STALLS_HOLD, SEEK_SETTLE_MS, SystemClock::elapsedRealtime)
 
     private fun noteStall(mediaId: String, tooOften: Boolean) {
         stalls = mediaId to (if (stalls.first == mediaId) stalls.second + 1 else 1)
         if (tooOften || stalls.second >= STALLS_HOLD) {
             tooSlowFor = mediaId
+            // One still looking or loading would put the song back up.
+            upgradeJob?.cancel()
+            NerdStats.onUpgrade(null)
             Log.i(TAG, "The better streams of $mediaId kept stalling; it stays on the one it has")
         }
     }
@@ -4710,17 +4712,16 @@ class PlaybackService : MediaLibraryService() {
      */
     private fun watchStall(state: Int) {
         stallJob?.cancel()
-        if (state != Player.STATE_BUFFERING) return
         val player = mediaSession?.player as? ExoPlayer ?: return
-        val item = player.currentMediaItem ?: return
-        val uri = item.localConfiguration?.uri ?: return
-        if (!isUpgradedUri(uri) && externalStreamKeyOf(uri) == null) return
-        // Only mid-song: the start and a seek buffer by design.
-        if (player.currentPosition < STALL_MIN_POSITION_MS) return
+        val item = player.currentMediaItem
+        val uri = item?.localConfiguration?.uri
+        // A song started on its better stream has it behind its start-up address.
+        val better = uri?.let(::selectedUri)?.takeIf { isUpgradedUri(it) || externalStreamKeyOf(it) != null }
         val at = player.currentPosition
-        val ranDry = player.playWhenReady && SystemClock.elapsedRealtime() - soughtAt > SEEK_SETTLE_MS
-        if (ranDry) Log.d(TAG, "Better stream for ${item.mediaId} stopped to buffer at ${at}ms")
-        val tooOften = ranDry && shortStalls.add(item.mediaId)
+        // Only mid-song: the start and a seek buffer by design.
+        val tooOften = shortStalls.state(state, player.playWhenReady, better?.takeIf { at >= STALL_MIN_POSITION_MS }?.toString())
+        if (state != Player.STATE_BUFFERING || item == null || better == null || at < STALL_MIN_POSITION_MS) return
+        Log.d(TAG, "Better stream for ${item.mediaId} buffers at ${at}ms")
         stallJob = scope.launch {
             if (!tooOften) delay(STALL_FALLBACK_MS)
             if (player.playbackState != Player.STATE_BUFFERING || !player.playWhenReady) return@launch
@@ -5208,7 +5209,7 @@ class PlaybackService : MediaLibraryService() {
         const val STALLS_HOLD = 2
         /** Short stops of its better stream after which a song goes back to the regular one. */
         const val SHORT_STALLS_HOLD = 3
-        /** Buffering this soon after a seek is the seek's own. */
+        /** Buffering this soon after playing on from a seek is still the seek's. */
         const val SEEK_SETTLE_MS = 2_000L
         /** Stuck buffering this long mid-song, a music video's picture steps down a rung. */
         const val VIDEO_STALL_MS = 6_000L
