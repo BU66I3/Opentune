@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.lazy.ScalingLazyColumn
@@ -41,6 +42,7 @@ import com.opentune.ui.theme.AppIcons
 import com.opentune.wear.AppIcon
 import com.opentune.wear.Message
 import com.opentune.wear.Place
+import com.opentune.wear.WatchSpeaker
 import com.opentune.wear.rememberWords
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -199,21 +201,29 @@ fun Pair(onDone: () -> Unit) {
 
 /** Connect and the account on the watch. */
 @Composable
-fun Settings(onPair: () -> Unit) {
+fun Settings(onPair: () -> Unit, onUpdate: () -> Unit) {
     val name by Connect.deviceName.collectAsState()
     val enabled by Connect.enabled.collectAsState()
     val group by Connect.group.collectAsState()
     val sync by Connect.accountSync.collectAsState()
     val signedIn by AccountStore.signedIn.collectAsState()
     val account by AccountStore.account.collectAsState()
+    val update by com.opentune.wear.WatchSelfUpdate.state.collectAsState()
     val rename = rememberWords("This watch's name") { Connect.setDeviceName(it) }
     var confirmLeave by remember { mutableStateOf(false) }
+    val speaker by WatchSpeaker.allowed.collectAsState()
+    val context = LocalContext.current
+    val hasSpeaker = remember { WatchSpeaker.exists(context) }
     val list = rememberScalingLazyListState()
     ScreenScaffold(scrollState = list) { padding ->
         ScalingLazyColumn(state = list, contentPadding = padding, modifier = Modifier.fillMaxSize()) {
             item { ListHeader { Text("Settings") } }
             item { Place("Name", AppIcons.Edit, secondary = name) { rename() } }
+            if (hasSpeaker) item {
+                Place("Play on speaker", AppIcons.Speaker, secondary = if (speaker) "On" else "Off, needs headphones") { WatchSpeaker.set(!speaker) }
+            }
             item { Place("Connect", AppIcons.PowerSettingsNew, secondary = if (enabled) "On" else "Off") { Connect.setEnabled(!enabled) } }
+            item { Place("Updates", AppIcons.SystemUpdate, secondary = com.opentune.wear.ui.UpdateText.short(update), onClick = onUpdate) }
             item { Place(if (group == null) "Pair with phone" else "Pair again", AppIcons.QrCode2, onClick = onPair) }
             if (group != null) item {
                 Place(if (confirmLeave) "Tap again to leave" else "Leave devices", AppIcons.LinkOff) {
