@@ -86,7 +86,10 @@ class CarLibrary(
     private val episodes = ConcurrentHashMap<String, com.opentune.data.podcasts.PodcastEpisode>()
 
     internal var hideExplicit: () -> Boolean = { ContentFilter.hideExplicit }
-    /** AI Shield isn't for the listener's own songs and downloads, here as on the phone; what's fetched has been through it. */
+    /** What a search found: past AI Shield too, as in the app's own search. */
+    private fun found(rows: List<Song>) = ContentFilter.songs(rows, hideExplicit())
+
+    /** AI Shield isn't for the listener's own songs and downloads, here as on the phone; other lists fetched have been through it. */
     private fun filtered(rows: List<Song>) = rows.filterNot { hideExplicit() && it.isExplicit == true }
     private val fallbackPages = ConcurrentHashMap.newKeySet<String>()
 
@@ -123,9 +126,10 @@ class CarLibrary(
             fresh()?.let { return it }
             if (!hasLocal && cached.isEmpty()) return refresh(false)
             if (background == null && !hasLocal) return loadOr(cached) { refresh(true) }
-            // One already loading is waited for, then its rows are taken: it may not tell this page itself.
+            // One already loading is waited for and its rows taken, as it may not tell this page itself.
+            val loading = mutex.isLocked
             background?.launch(Dispatchers.IO) {
-                val refreshed = loadOr(cached) { refresh(true) }
+                val refreshed = if (loading) mutex.withLock { previous().ifEmpty { cached } } else loadOr(cached) { refresh(true) }
                 if (refreshed != cached) withContext(Dispatchers.Main) {
                     onRowsChanged(parent, refreshed.size)
                     if (parent == PODCAST_NEW) onRowsChanged(PODCASTS, refreshed.size)
@@ -224,6 +228,8 @@ class CarLibrary(
         browser: MediaSession.ControllerInfo?,
         requestedId: String? = null,
     ): List<MediaItem> {
+        // Before listing: that may fail without a connection, or the connection come back meanwhile.
+        if (parentId in WITH_CONNECTION && !online()) shownOffline += parentId
         val limit = browser?.let { rootLimits[it.packageName] } ?: 0
         val page = if (parentId.startsWith(BROWSE_PAGE)) pageId(parentId, BROWSE_PAGE) else null
         val items = when {
@@ -234,11 +240,7 @@ class CarLibrary(
             }
             parentId == ROOT -> rootTabs(limit)
             parentId == DIRECTORY -> destinations()
-            parentId == BROWSE -> {
-                // It has nothing to list without a connection, and fails.
-                if (!online()) shownOffline += BROWSE
-                browseItems()
-            }
+            parentId == BROWSE -> browseItems()
             parentId == RELEASES || parentId.startsWith(MOOD) -> {
                 val rows = browseRows(parentId)
                 if (rows.size <= MAX_SONGS) rows else rows.chunked(MAX_SONGS).mapIndexed { index, chunk ->
@@ -301,7 +303,6 @@ class CarLibrary(
             parentId.startsWith(SERVER_PLAYLIST) -> songs(parentId, Subsonic.playlist(parentId.removePrefix(SERVER_PLAYLIST)).second)
             else -> emptyList()
         }
-        if (parentId in WITH_CONNECTION && !online()) shownOffline += parentId
         grantArtwork(items, browser)
         return items
     }
@@ -317,7 +318,7 @@ class CarLibrary(
 
     suspend fun search(query: String, browser: MediaSession.ControllerInfo): List<MediaItem> {
         val results = ContentFilter.results(MusicRepository.search(query, SearchFilter.ALL), hideExplicit())
-        val tracks = filtered(results.mapNotNull(::songOf)).toSet()
+        val tracks = found(results.mapNotNull(::songOf)).toSet()
         listed[SEARCH] = tracks.toList()
         val items = results.mapNotNull { result ->
             when (result) {
@@ -501,6 +502,8 @@ class CarLibrary(
                 Audiobooks.save(saved.chapterId, saved.positionMs, saved.title, saved.author, reachedEnd = true)
                 return queue(chapters, 0, 0L, explicit = true)
             }
+            // Nothing says where the book ends, and there's no chapter here after this one: from its start.
+            if (catalogue.isEmpty() && chapters.size > 1 && chapters.last().videoId == saved.chapterId) return queue(chapters, 0, 0L, explicit = true)
             throw java.io.IOException("Next chapter unavailable")
         }
         return queue(listOf(bookSong(saved)), 0, saved.positionFor(saved.chapterId) ?: 0L, explicit = true)
@@ -586,8 +589,8 @@ class CarLibrary(
             filtered(History.recents(History.records.value, MAX_SONGS)).ifEmpty { filtered(LibraryStore.liked.value.map { it.toSong() }) }.shuffled()
         } else {
             // The mixed search leads with YouTube's best match; songs only if it has none.
-            filtered(MusicRepository.search(query, SearchFilter.ALL).mapNotNull(::songOf)).firstOrNull()?.let(::listOf)
-                ?: filtered(MusicRepository.search(query, SearchFilter.SONGS).mapNotNull(::songOf)).take(1)
+            found(MusicRepository.search(query, SearchFilter.ALL).mapNotNull(::songOf)).firstOrNull()?.let(::listOf)
+                ?: found(MusicRepository.search(query, SearchFilter.SONGS).mapNotNull(::songOf)).take(1)
         }
         Log.d(TAG, "voice request \"$query\": ${songs.size} song(s)")
         return MediaSession.MediaItemsWithStartPosition(filtered(songs).map { it.toMediaItem() }, 0, 0L)
@@ -621,10 +624,15 @@ class CarLibrary(
     private fun availableItem(item: ShelfItem): Boolean =
         !(hideExplicit() && item.explicit) && (item.browseId?.let(::availableCollection) ?: (item.videoId?.let(::playable) == true))
 
+    /** The mixes made here, and the plays, hidden songs and hour they were made for. */
+    @Volatile private var carMixes: Pair<Any, List<DailyMixes.Mix>>? = null
+
     private fun savedMixes() =
         DailyMixes.latest.ifEmpty {
             // The car can start the player without the phone's Home, which makes them.
-            DailyMixes.build(History.records.value, hidden = LibraryStore.hidden.value).also(DailyMixes::publish)
+            val made = Triple(History.records.value, LibraryStore.hidden.value, System.currentTimeMillis() / 3_600_000L)
+            carMixes?.takeIf { it.first == made }?.second
+                ?: DailyMixes.build(made.first, hidden = made.second).also { carMixes = made to it }
         } + MixSnapshots.mixes(MixSnapshots.GENRES).value +
             MixSnapshots.mixes(MixSnapshots.DISCOVER).value
 
@@ -819,8 +827,9 @@ class CarLibrary(
                 val asked = playlistsAsked?.takeIf { it.first == owner && elapsedMs() - it.second < BROWSE_FRESH_MS }
                 if (asked == null && !refreshPlaylists.isLocked) background.launch(Dispatchers.IO) {
                     refreshPlaylists.withLock {
-                        playlistsAsked = owner to elapsedMs()
-                        val fresh = accountPlaylists(cached, online()) { MusicRepository.libraryPlaylists() }
+                        val fresh = accountPlaylists(cached, online()) {
+                            MusicRepository.libraryPlaylists().also { playlistsAsked = owner to elapsedMs() }
+                        }
                         if (owner == LibraryCache.owner() && fresh != cached && LibraryCache.playlists.value != cached) {
                             withContext(Dispatchers.Main) { onRowsChanged(PLAYLISTS, fresh.size) }
                         }
@@ -1046,10 +1055,12 @@ class CarLibrary(
         val byId = local.associateBy { it.videoId }
         if (order.isNotEmpty() && order.all { it in byId }) return order.map(byId::getValue)
         // The tap waits this long at most, also behind a load already under way.
-        val page = kotlinx.coroutines.withTimeoutOrNull(BOOK_TIMEOUT_MS) { loadOr(emptyList()) { bookPage(id, hasLocal = false) } }
+        val page = kotlinx.coroutines.withTimeoutOrNull(BOOK_TIMEOUT_MS) { loadOr(emptyList()) { bookPage(id, hasLocal = false, quick = true) } }
         if (!page.isNullOrEmpty()) return page
+        // The next tap tries again.
+        fallbackPages.add(BOOK_PAGE + Uri.encode(id))
         val book = Audiobooks.progress.value[id]?.let(::bookSong) ?: local.firstOrNull() ?: return local
-        return order.mapIndexed { i, chapter -> byId[chapter] ?: book.copy(videoId = chapter, title = "Chapter ${i + 1}") }.ifEmpty { local }
+        return order.mapIndexed { i, chapter -> byId[chapter] ?: book.copy(videoId = chapter, title = "Chapter ${i + 1}", durationText = null) }.ifEmpty { local }
     }
 
     private suspend fun bookChapters(id: String, requestedId: String?): List<Song> {
@@ -1062,9 +1073,9 @@ class CarLibrary(
         return bookPage(id, canList(local, requestedId) { it.videoId }).ifEmpty { local }
     }
 
-    private suspend fun bookPage(id: String, hasLocal: Boolean): List<Song> =
+    private suspend fun bookPage(id: String, hasLocal: Boolean, quick: Boolean = false): List<Song> =
         pageRows(BOOK_PAGE + Uri.encode(id), collectionPages, hasLocal) {
-            val fallback = it || Audiobooks.savedOrder(id).isNotEmpty() || Audiobooks.progress.value.containsKey(id)
+            val fallback = it || quick || Audiobooks.savedOrder(id).isNotEmpty() || Audiobooks.progress.value.containsKey(id)
             val page = loadBook(id, if (fallback) BOOK_TIMEOUT_MS else 0L)
             if (Audiobooks.savedOrder(id).isEmpty()) Audiobooks.rememberChapters(id, page.chapters)
             page.chapters.map { it.toSong(page.book) }
@@ -1338,7 +1349,7 @@ class CarLibrary(
         private const val TAG = "CarLibrary"
         const val ROOT = "root"
         /** The pages that show less without a connection. */
-        private val WITH_CONNECTION get() = setOf(HOME, BROWSE, LIBRARY, PLAYLISTS)
+        private val WITH_CONNECTION get() = setOf(HOME, RECENT, BROWSE, LIBRARY, PLAYLISTS, PODCASTS, BOOKS, RELEASES, MOODS)
         private const val DIRECTORY = "browse" // The original one-tab directory ID.
         internal const val BROWSE = "discover"
         private const val BROWSE_PAGE = "browse-page:"

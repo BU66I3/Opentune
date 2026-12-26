@@ -1211,6 +1211,10 @@ class CarLibraryTest {
             val queue = cold.resolve(listOf(tile), 0, 0L)
             assertEquals(ids, queue.mediaItems.map { it.mediaId })
             assertEquals("Chapter 3", queue.mediaItems[2].mediaMetadata.title)
+            // The next tap asks for the book again.
+            cold.loadBook = { _, _ -> Audiobooks.BookPage(Audiobooks.Book("partly", "Book", "Reader"), null, null,
+                ids.mapIndexed { i, id -> Audiobooks.Chapter(id, i + 1, "Part ${i + 1}", 60_000L) }) }
+            assertEquals("Part 3", cold.resolve(listOf(row), 0, 0L).mediaItems[2].mediaMetadata.title)
             // Without a connection only what's here can play.
             cold.online = { false }
             assertEquals(listOf(ids[0], ids[1], ids[3]), cold.resolve(listOf(tile), 0, 0L).mediaItems.map { it.mediaId })
@@ -1231,6 +1235,12 @@ class CarLibraryTest {
         assertEquals(setOf(CarLibrary.LIBRARY, CarLibrary.BROWSE), told.toSet())
         library.networkChanged()
         assertEquals(2, told.size)
+        // A page that failed for want of a connection is told too.
+        library.online = { false }
+        runCatching { library.children(CarLibrary.BOOKS, null) }
+        library.online = { true }
+        library.networkChanged()
+        assertEquals(CarLibrary.BOOKS, told.last())
     }
 
     @Test
