@@ -3298,7 +3298,7 @@ class PlaybackService : MediaLibraryService() {
                 val best = pending.maxByOrNull(::score) ?: continue
                 pending.remove(best)
                 if (moved && score(best) <= playing) { pending.clear(); continue }
-                if (player.currentMediaItem?.mediaId != id || id == tooSlowFor) break
+                if (player.currentMediaItem?.mediaId != id) break
                 if (player.duration > 0 && player.duration - player.currentPosition < UPGRADE_MIN_REMAINING_MS) break
                 if (swapToUpgrade(player, id, externalStreamUri(id, best.key), quiet = quiet)) {
                     moved = true
@@ -4696,6 +4696,8 @@ class PlaybackService : MediaLibraryService() {
         stalls = mediaId to (if (stalls.first == mediaId) stalls.second + 1 else 1)
         if (tooOften || stalls.second >= STALLS_HOLD) {
             tooSlowFor = mediaId
+            // A search still going would put the song back up. A switch under way ends by itself: it may be what's heard.
+            if (!PlaybackRequests.switchingStream) { upgradeJob?.cancel(); NerdStats.onUpgrade(null) }
             Log.i(TAG, "The better streams of $mediaId kept stalling; it stays on the one it has")
         }
     }
@@ -4717,7 +4719,7 @@ class PlaybackService : MediaLibraryService() {
         val at = player.currentPosition
         // Only mid-song: the start and a seek buffer by design.
         // Nor while another stream is loading beside it, which is what may be starving it.
-        val counts = at >= STALL_MIN_POSITION_MS && upgradeJob?.isActive != true
+        val counts = at >= STALL_MIN_POSITION_MS && !PlaybackRequests.switchingStream
         val tooOften = shortStalls.state(state, player.playWhenReady, better?.takeIf { counts }?.toString())
         if (state != Player.STATE_BUFFERING || item == null || better == null || at < STALL_MIN_POSITION_MS) return
         Log.d(TAG, "Better stream for ${item.mediaId} buffers at ${at}ms")
@@ -4796,8 +4798,6 @@ class PlaybackService : MediaLibraryService() {
      * JioSaavn's link was more than a few minutes old.
      */
     private fun fallbackUri(mediaId: String, failed: android.net.Uri?): android.net.Uri {
-        // Asked back onto its original stream from the menu, and it stopped before getting there.
-        if (mediaId in revertHold) return youtubeFallbackUri(mediaId)
         beforeSwap?.takeIf { it.first == mediaId }?.second?.takeIf { it != failed }
             ?.let(::externalStreamKeyOf)?.takeIf { ExternalStreams.get(mediaId, it) != null }
             ?.let { return externalStreamUri(mediaId, it) }
