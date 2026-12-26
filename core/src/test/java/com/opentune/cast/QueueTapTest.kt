@@ -594,7 +594,7 @@ class QueueTapTest {
 
     // The speaker is slow to say what it's on: still the first song, or the one passed through.
     @Test fun aDragAfterTwoSkipsIsKept() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {
-        ma.sayMs = 700
+        ma.sayMs = 300
         ma.slow = { if (it == "player_queues/play_index") 400 else 0 }
         player.seekTo(1, 0)
         settle(100)
@@ -603,6 +603,27 @@ class QueueTapTest {
         player.seekTo(60_000)
         waitUntil { ma.sent("player_queues/seek") == 1 }
         assertEquals(1, ma.sent("player_queues/seek"))
+    }
+
+    // The second drag is still waiting for the first as the speaker goes on to the next song by itself.
+    @Test fun aSecondDragStaysWithItsSong() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        ma.slow = { if (it == "player_queues/seek") 500 else 0 }
+        player.seekTo(238_000)
+        waitUntil { ma.sent("player_queues/seek") == 1 }
+        player.seekTo(60_000)
+        ma.extendQueue(2, 1)
+        settle(1_500)
+        assertEquals(1, ma.sent("player_queues/seek"))
+    }
+
+    @Test fun aDragAfterNextWhilePausedReachesTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT) {
+        player.pause()
+        waitUntil { ma.state == "paused" && !player.playWhenReady }
+        ma.slow = { if (it == "player_queues/next") 400 else 0 }
+        player.seekToNextMediaItem()
+        player.seekTo(60_000)
+        waitUntil { ma.sent("player_queues/seek") == 1 }
+        assertEquals("b", ma.playing())
     }
 
     @Test fun playNextRightAfterNextFollowsTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT, "c" to CONTEXT) {

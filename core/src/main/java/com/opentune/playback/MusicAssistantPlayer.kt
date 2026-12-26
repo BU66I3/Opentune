@@ -92,6 +92,8 @@ class MusicAssistantPlayer(
             }
         }
     private var pendingSeek: PendingSeek? = null
+    /** The row of the speaker's queue the last skip goes to. */
+    private var skipTo: String? = null
     private var pendingPlay: Boolean? = null
     private var pendingPlayUntil = 0L
     private var volumeWanted: Int? = null
@@ -652,6 +654,7 @@ class MusicAssistantPlayer(
      */
     private fun skip(from: String?, moved: suspend () -> Unit = {}, block: suspend () -> Unit): ListenableFuture<*> {
         val shown = pendingSeek
+        val playing = pendingPlayUntil
         return press(Press.Kind.SKIP) {
             if (from == null || from == ma.queue.value.itemId) {
                 block()
@@ -660,6 +663,8 @@ class MusicAssistantPlayer(
                 // Not shown there any longer: the speaker says where it is.
                 if (pendingSeek === shown) pendingSeek = null
                 moved()
+                // Nothing was started after all: Play is a press to act on.
+                if (leftPlaying != true && pendingPlayUntil == playing) pendingPlay = null
                 invalidateState()
             }
         }
@@ -723,9 +728,13 @@ class MusicAssistantPlayer(
         val now = SystemClock.elapsedRealtime()
         // Where a skip goes on from; not known while an earlier one is on its way.
         val from = ma.queue.value.itemId.takeIf { underWay().none { it.kind == Press.Kind.SKIP } && pendingSeek == null }
+        val skipping = underWay().any { it.kind == Press.Kind.SKIP }
+        // The song a skip goes to, and the speaker hasn't said it's there: it may say any song on the way.
+        val arriving = row.id == skipTo && (skipping || pendingSeek?.let { it.itemId == row.id && it.from != row.id } == true)
         pendingSeek = row.id?.let { PendingSeek(it, position, ma.queue.value.itemId, now + CONFIRM_MS) }
         // Another song starts, paused or not.
         if (mediaItemIndex != current) {
+            skipTo = row.id
             pendingPlay = true
             pendingPlayUntil = now + CONFIRM_MS
         }
@@ -735,11 +744,9 @@ class MusicAssistantPlayer(
             mediaItemIndex == current -> {
                 // Dragged on before the last place was asked for: only the new one counts.
                 underWay().lastOrNull()?.takeIf { it.kind == Press.Kind.SEEK }?.let { last -> drop { it === last } }
-                // Known only with no skip on its way: a slow speaker may yet say it's on one passed through.
-                val on = from?.let { setOf(row.id, it) }
                 press(Press.Kind.SEEK) {
-                    // On another song by now, that one stays where it is.
-                    if (row.id != null && on != null && ma.queue.value.itemId !in on) return@press
+                    // On another song by now, or a skip is taking it to one, that one stays where it is.
+                    if (row.id != null && !arriving && (skipping || ma.queue.value.itemId !in setOf(row.id, from))) return@press
                     if (leftPlaying ?: playing) ma.seek(position) else ma.cue(position)
                 }
             }
