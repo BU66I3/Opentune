@@ -746,11 +746,11 @@ class MusicAssistantPlayer(
                 underWay().lastOrNull()?.takeIf { it.kind == Press.Kind.SEEK }?.let { last -> drop { it === last } }
                 press(Press.Kind.SEEK) {
                     // On another song by now, or a skip is taking it to one, that one stays where it is.
-                    if (row.id != null && !arriving && (skipping || ma.queue.value.itemId !in setOf(row.id, from))) return@press
+                    if (row.id != null && !(arriving && skipTo == row.id) && (skipping || ma.queue.value.itemId !in setOf(row.id, from))) return@press
                     if (leftPlaying ?: playing) ma.seek(position) else ma.cue(position)
                 }
             }
-            seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> skip(from) { ma.next() }
+            seekCommand == Player.COMMAND_SEEK_TO_NEXT || seekCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> skip(from, moved = { if (skipTo == row.id) skipTo = null }) { ma.next() }
             seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS || seekCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> skip(from, moved = { row.id?.let { ma.playItem(it, position); leftPlaying = true } }) { ma.previous() }
             else -> {
                 // Picked from the queue. It takes the place of a skip or another song still waiting.

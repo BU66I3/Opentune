@@ -616,13 +616,16 @@ class QueueTapTest {
         assertEquals(1, ma.sent("player_queues/seek"))
     }
 
-    @Test fun aDragAfterNextWhilePausedReachesTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT) {
+    // Seeking starts the song there, as the tap would have; only marking the place wouldn't.
+    @Test fun aDragAfterATapWhilePausedReachesTheNewSong() = casting("a" to CONTEXT, "b" to CONTEXT) {
         player.pause()
         waitUntil { ma.state == "paused" && !player.playWhenReady }
-        ma.slow = { if (it == "player_queues/next") 400 else 0 }
-        player.seekToNextMediaItem()
+        ma.slow = { if (it == "player_queues/play_index") 400 else 0 }
+        player.seekTo(1, 0)
+        settle(50)
         player.seekTo(60_000)
         waitUntil { ma.sent("player_queues/seek") == 1 }
+        assertEquals(1, ma.sent("player_queues/seek"))
         assertEquals("b", ma.playing())
     }
 
