@@ -970,7 +970,7 @@ object Connect {
                 val podcastMail = if (podcasts) PodcastMail(group.secret) else null
                 val addons = if (addonSharing) AddonMail(group.secret) else null
                 addonMail = addons
-                val pool = RelayPool(Together.RELAYS, listOfNotNull(filter, mail.filter(), plays?.filter(), podcastMail?.filter(), addons?.filter(), accountDoor?.let { ConnectDoor.filter(listOf(it.tag)) }))
+                val pool = RelayPool(Together.RELAYS, listOfNotNull(filter, mail.filter(), plays?.filter(), podcastMail?.filter(), addons?.filter(), accountDoor?.let { ConnectDoor.filter(listOf(it.tag)) }), spread = group.tag)
                 val made = ConnectSession(
                     group, myId, name, form, ConnectionConnectPlayer { connection ?: player }, pool, view,
                     { template, name -> _notices.tryEmit(Tr.f(template, name)) }, main,
